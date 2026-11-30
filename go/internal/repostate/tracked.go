@@ -1,0 +1,56 @@
+// Package repostate lists the files git tracks under a directory and the
+// files present in the working tree. Scanners bind to these sets.
+package repostate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/mickeyyaya/evolve-loop/go/internal/sysexec"
+)
+
+func TrackedFiles(root, relDir string) ([]string, error) {
+	all, err := TrackedTree(root, relDir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	clean := filepath.Clean(relDir)
+	for _, rel := range all {
+		if filepath.Dir(rel) == clean {
+			files = append(files, rel)
+		}
+	}
+	return files, nil
+}
+
+func TrackedTree(root, relDir string) ([]string, error) {
+	out, err := sysexec.Command(context.Background(), "git", "-C", root, "ls-files", "-z", "--", relDir).Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("git ls-files %s in %s: %w: %s", relDir, root, err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return nil, fmt.Errorf("git ls-files %s in %s: %w", relDir, root, err)
+	}
+	return splitNUL(string(out)), nil
+}
+
+func TrackedSet(root, relDir, ext string) (map[string]bool, error) {
+	files, err := TrackedFiles(root, relDir)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		base := filepath.Base(f)
+		if strings.HasSuffix(base, ext) {
+			set[strings.TrimSuffix(base, ext)] = true
+		}
+	}
+	return set, nil
+}

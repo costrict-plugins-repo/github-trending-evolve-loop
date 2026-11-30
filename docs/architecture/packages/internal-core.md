@@ -1,0 +1,2413 @@
+# internal/core
+
+> **Isolation ([ADR-0154](../adr/0154-the-pipeline-is-the-only-controller-and-each-agent-is-an-isolated-replaceable-worker.md)).** The orchestrator builds the artifact index and checks the typed flow decisions of the agent cell (I-4, I-8). The spec of record: [llm-isolation.md](../llm-isolation.md).
+
+> Filled incrementally by file group.
+> This page holds groups 1–2 of 13 (`activating_fields_guard_test.go` through `continuation_snapshot_test.go`).
+> Later groups extend each section.
+> Related records:
+> - the advisor leaf [internal-core-advisor.md](internal-core-advisor.md) and its extraction [04-advisor.md](../decomposition/04-advisor.md);
+> - the other extracted units in [decomposition/](../decomposition/00-program-review-2026-09-14.md) ([ADR-0103](../adr/0103-component-breakdown-program.md));
+> - the state schema in [internal-cyclestate.md](internal-cyclestate.md);
+> - the allocation lease in [ADR-0049](../adr/0049-concurrent-multi-cycle-execution.md);
+> - the transition kernel in [ADR-0058](../adr/0058-config-drive-transition-kernel.md);
+> - the halt floor and the fingerprint ack ledger in [ADR-0072](../adr/0072-system-failure-policy-and-halt.md);
+> - the bookkeeping regrade in [ADR-0086](../adr/0086-bookkeeping-regrade-microcycle.md);
+> - the audit repair loop in [ADR-0092](../adr/0092-audit-repair-loop.md) and [ADR-0093](../adr/0093-retry-envelope-and-terminal-retro.md);
+> - the protected control plane in [ADR-0064](../adr/0064-pipeline-integrity-boundary.md);
+> - the docs floor in [ADR-0077](../adr/0077-docs-floor-for-architecture-changes.md);
+> - the Build explanation contract in [build-explanation-contract.md](../build-explanation-contract.md);
+> - the outcome chokepoint in [ADR-0044](../adr/0044-unified-phase-recovery-protocol.md);
+> - the carryover unit in [03-carryover-lifecycle.md](../decomposition/03-carryover-lifecycle.md);
+> - the composition-verdict ledger side in [internal-adapters-ledger.md](internal-adapters-ledger.md) and [ADR-0048](../adr/0048-work-conservation-fast-reland-resilient-ship.md);
+> - the console lease in [ADR-0080](../adr/0080-runtime-console-plane-separation.md);
+> - continuation-on-fail in [ADR-0076](../adr/0076-convergence-architecture.md), its registry release in [ADR-0085](../adr/0085-continuation-registry-release.md) and [ADR-0089](../adr/0089-continuation-retirement-and-live-scope-guard.md), and its ledger gate in [continuation-defect-ledger.md](../continuation-defect-ledger.md);
+> - the operator dials in [runtime-reference.md](../../operations/runtime-reference.md).
+>
+> This page keeps the package-level detail those docs omit.
+
+## Purpose
+
+`internal/core` is the orchestrator.
+It allocates each cycle's number, dispatches the phases in order, and decides every transition and failure disposition.
+It runs the deterministic floors that grade a phase's output before the next phase starts.
+It also owns the batch-level blocker breaker and the boot-time recovery of a dirty main tree.
+It moves build output a builder leaked into the main tree.
+It carries audited work forward across fleet rebases and failed cycles, and connects the carryover memory to each cycle.
+
+## Design
+
+- **Each phase dispatch writes the input index of the cell first** (`input_index.go`, X5 of [ADR-0154](../adr/0154-the-pipeline-is-the-only-controller-and-each-agent-is-an-isolated-replaceable-worker.md), spec [llm-isolation.md](../llm-isolation.md) §8.5).
+  - `cycleRun.dispatch` calls `writeInputIndex` before the loop of tries.
+  - After a try with a verdict, `cycleRun.handoffRequests` gives the cell (`RequestCell`) to the port of `WithRequestHandoff`. `RequestHandoffWired` is the wiring proof of the composition root. So the next phase finds the result of a request in its index ([llm-isolation.md](../llm-isolation.md) §7.2.1). An error prints `WARN request channel of <phase>`, and the cycle goes on.
+  - The item ids come from the `fleet_scope` of the cycle context. When the cycle already has a record in `.evolve/lineage/` with item ids, the record wins, also for a new run id. The new record keeps the item ids and the goal hash. It takes the new run id. The first dispatch writes the record before the index, so a failed index does not lose it.
+  - At the start of a run, the host value of the fleet scope (`ipcenv.FleetScopeKey`) wins over `lane-scope.json`, and `materializeLaneScope` writes the file from it. `loadLaneScope`, `LaneScopeIDs` and `readLanePin` call `committedset`, so with a record, they return the record and never the file.
+  - A record that cannot be written for a cycle with a fleet scope stops the dispatch with `ErrLaneRecordUnwritable`, so no cell starts. A failed index stays a WARN. `cycleRecord` takes the goal hash from the request, and it does not read the file.
+  - When `dispatch` returns, on each path, `cycleRun.reportLanePinDrift` compares the file with the record (`committedset.LaneDrift`). When they differ, it emits `ISOLATION_LANE_PIN_FORGED` one time for each cycle. The signal gives both lists, the file path and the next step.
+  - It reads `isolation.lineage_max` from the policy. Then it builds the index, writes the record and writes `<ws>/inputs/index.json`.
+  - A failure removes the index of the earlier phase and prints `WARN input index for <phase>`, so the cell gets no index grants.
+  - The phase request carries no index entry: the agent opens what it needs (`TestDispatch_TheIndexIsTheOnlyLineageInputAndNoEntryIsPreloadedIntoTheRequest`).
+  - The handoff correction of `enforcedHandoffRejection` sends the agent to the `handoff-asks` entry of the index (`TestHandoffAsksTravelInTheIndex`).
+  - `handoffRequestBlock` (`handoff_persona.go`) renders the request block of the pair into the task contract of tdd and build. It builds the request with `request.ForPair`. It uses the path lookup of `seedTaskContract` (`contractPathResolver`), so the block and the contract read the same item files (`TestSeedTaskContract_AFleetScopePathItemRendersTheSameAcceptanceInBothHalves`).
+  - The block puts each ask text on one line, so inbox text cannot add a line (`TestHandoffRequestBlock_CollapsesNewlinesInAskText`).
+  - `stampHandoffAuthor` runs first in `HandoffReviewer.Review`, and only for a phase that has a ledger pair. The tree digest is never computed for another phase (`TestHandoffReviewer_ATreeIsComputedOnlyForAPhaseWithALedgerPair`).
+  - The stamp sets `author` from the dispatch record (`TestHandoffReviewer_ReplacesAnAgentWrittenAuthorWithTheDispatchRecord`). When no trustworthy record exists, it sets `author` to `{"cli":"unattributed"}` and logs one WARN (`TestHandoffReviewer_NoTrustworthyDispatchRecordReplacesTheAuthorWithUnattributedAndWarnsOnce`).
+  - A call-log read error does not stop the digest stamp or the stale check (`TestHandoffReviewer_ACallLogReadErrorStillStampsTheDigest`).
+  - The stamp sets `output_digest` from `worktreeContentSHA` when the ledger has none. It writes the round of that stamp in the key `stamp`, which only the pipeline writes.
+  - A different digest makes the check outcome `invalid` when `round` did not rise above the stamped round (`TestHandoffReviewer_TheSameRoundOnANewTreeIsInvalid`, `TestHandoffReviewer_AStaleDigestMakesTheCheckInvalidAndNamesIt`). A higher `round` gets a fresh stamp (`TestHandoffReviewer_AnInPlaceEditThatRaisesTheRoundIsStampedFresh`).
+- **A fleet lane finds the quota-paused cycle of its todo** (`lane_resume.go`). `FindLaneResume` returns the checkpoint only when the newest cycle of the todo scope paused on a quota wall and the checkpoint is still resumable. `EmitLaneResumed` publishes `ORCHESTRATOR_LANE_RESUMED`. The flow and the conditions are in [checkpoint-resume.md](../checkpoint-resume.md#fleet-lane-resume).
+- **A resume pends a carrier that a crash left at HEAD** (`resume_carrier_heal.go`, ADR-0105 B1). The unwind and the debugger re-entry each commit a carrier with the trailer `Evolve-Carrier: cycle-<N>/<run>`, rebase it, then pend it. After a crash between the rebase and the pend, a resumed ship re-audits an empty `git diff HEAD`.
+  - `loadResumeBootstrap` calls `healCarrierAtHead` before a phase runs. It pends the change on its fork point only when the trailer names this cycle and run. It never acts in an in-place worktree, outside a git checkout or during a rebase. In a git checkout, a git failure fails the resume.
+  - The heal does not move `WorktreeBaseSHA`. The resumed cycle sees a pending change on the new base. The tree-binding check of ship then decides the next phase, as for the W0 split of the design review.
+  - Pinned by `TestLoadResumeBootstrap_PendsARebasedCarrierBeforeAnyPhaseRuns` and `TestCarrierAtHead_RecognisesOnlyThisCycleAndRunsCarrier`.
+- **The routing order is the one successor authority, live and on resume.** The code is in `resume_transition.go`. The live walk takes the successor of an inserted phase from `cfg.Order` (`nextInOrder`). A resume of an inserted phase does the same: `nextInOrderRun` walks `cfg.Order` from the phase and skips each optional phase that `routing-plan.json` marks `run:false`.
+  - `routing-plan.json` is the raw plan of the router, before the floor clamp turns mandatory phases back on. Thus `resumeFloor` keeps `build`, `audit`, `ship`, each phase of the ship floor and each phase in `cfg.Mandatory`. A run:false entry never skips a kept phase, on the order walk and on the plan-array fallback. `tdd` is kept unless its conditional rule unpins it, as `router.ClampPlanToFloorWith` does. When the signals cannot be read, `tdd` stays kept.
+  - The archetype degrade goes to `build` until build is complete.
+  - A last guard, `holdShipFloor`, checks the result of each path. When the result is `ship` and `build` or `audit` is not in `CompletedPhases`, the resume goes to the missing phase. Thus `ship ⇒ build ∧ audit` holds on every resume path, whatever the order or the plan holds.
+  - Pinned by `TestResolveResumeNext_ThePlanCannotSkipTheIntegrityFloor`, `TestResolveResumeNext_ThePlanCannotSkipAuditOrShip`, `TestResolveResumeNext_ThePlanCannotSkipAPinnedTDD`, `TestResolveResumeNext_ATrivialCycleUnpinsTDDAsTheFloorClampDoes`, `TestResolveResumeNext_ThePlanCannotSkipAConfiguredMandatoryPhase`, `TestResolveResumeNext_ThePlanFallbackCannotSkipAConfiguredMandatoryPhase` `TestDegradeInsertedSuccessor_GoesToBuildUntilBuildIsComplete`, `TestHoldShipFloor_ShipWaitsForBuildAndAudit`, `TestResolveResumeNext_TheDegradeNeverReachesShipBeforeAudit` and `TestResolveResumeNext_APhaseOutsideTheOrderFallsBackToThePlan`.
+  - The resume reproduces only the skips of optional phases that the plan records (`run:false`). The live walk can also skip a phase by a router decision, and a resume does not repeat that decision. The walk reads `cfg.Order` once, so a name that occurs twice cannot loop.
+  - `nextFromRoutingPlan` reads the plan's array order. It is a fallback only for a phase that is not in the order. An example is a minted phase that a resumed process did not register again. The archetype degrade (`degradeInsertedSuccessor`) is the last fallback.
+  - Before this change, a resume took the plan's array order first, and a no-plan resume degraded by archetype. `bug-reproduction` is an Evaluate phase that runs before build, so a no-plan resume sent it to audit and skipped build. That is the red-test-never-greened shape of the [cycle-1550 incident](../../incidents/2026-08-24-anchor-order-splice-misslot.md).
+  - Pinned by `TestResolveResumeNext_ANoPlanResumeOfAPreBuildEvaluatePhaseGoesToBuild`, `TestResolveResumeNext_TheRoutingOrderOutranksThePlanArrayOrder`, `TestResolveResumeNext_TheOrderWalkSkipsWhatThePlanDoesNotRun`, `TestResolveResumeNext_APhaseOutsideTheOrderFallsBackToThePlan`, `TestResolveResumeNext_TheLastPhaseOfTheOrderEndsTheCycle` and `TestResolveResumeNext_APlanThatRunsNoLaterOptionalPhaseEndsTheCycle`.
+- **A mint batch is routed once** (`routing_dispatch.go`). `registerMintedPhases` registers each minted spec, then calls `phasespec.ApplyUserRouting` once for the batch. Thus a minted phase anchored to a later batch-mate gets the fixpoint placement, as discovered user phases do. Each mint warning is a `CONFIG_PHASE_ROUTING_DEFECT` signal: a rejected mint, a mint that clashes with a runner, a merge warning or a routing warning. Pinned by `TestRegisterMintedPhases_ABatchMateAnchorResolvesThroughTheFixpoint`, `TestRegisterMintedPhases_AnUnresolvableAnchorIsACodedSignal` and `TestRegisterMintedPhases_ARejectedOrClashingMintIsACodedSignal`.
+- **Cycle-number allocation.** `StateUpdater` is an optional storage capability, kept apart from `Storage` so every existing fake and adapter stays valid.
+  - With it, `allocateCycle` mints `max(LastCycleNumber, LastAllocatedCycleNumber, highest occupied go/acs/cycle<N>) + 1` through `UpdateState`.
+  - It runs before any artifact exists under that number.
+  - Without it, the orchestrator uses `LastCycleNumber + 1` above the same source floor.
+  - Resume never allocates: `RunCycleFromPhase` carries the cycle from the run record.
+- **Cycle-end persist is a merge, not a write.** On a `StateUpdater`, `persistCycleEndState` replaces the state with the run's outcome.
+  - It max-merges the lease and `LastCycleNumber` with disk and keeps the disk revision (`UpdateState` increments it).
+  - It unions `FailedAt` and `CarryoverTodos` with what peers wrote, because `EVOLVE_FLEET` skips the global lock.
+- **Audit-FAIL disposition at the audit chokepoint** (`decideAfterAuditFail`, [ADR-0093](../adr/0093-retry-envelope-and-terminal-retro.md)).
+  - It builds and writes the failure dossier, reads the audit's declared class, and computes the retry envelope from the policy table.
+  - It consults the `RetryAdjudicator` Strategy only when more than one action is legal.
+  - The proposal is clamped to the envelope. A granted retry re-enters `tdd` or `build` through `reentryPhase`.
+  - A decline goes to retro, which is the terminal learning step once per cycle.
+  - A floor halt still routes to retro so the cycle gets its post-mortem, and `SystemFailureSignal` stops the loop.
+  - `emitAuditRepairDecision` makes one coded signal: WARN `CodeAuditRepairDeclined`, or INFO `CodeAuditRepairGranted` with the try number.
+- **The audit_fix round runs after the audit-FAIL disposition** (`audit_fix_round.go`, [ADR-0158](../adr/0158-a-repair-round-runs-only-for-a-finding-the-lane-can-fix-and-the-auditor-applies-a-small-prescribed-fix.md) decisions 7 to 13). `recordAndBranch` gives the branch of `decideAfterAuditFail` to `cycleRun.auditFixRound`. The round records the `LADDER_AUDIT_FIX` choice and asks the registered `audit_fix` `RungHandler`. The handler result changes the branch:
+  - `Handled` without `Escalate` (`passed` or `held_proposal`): the next phase is `audit`, through the decision-only edge `audit→audit`. The audit runs again on the patched tree, so ship binds a fresh audit verdict. No tdd or build round runs. The reason prefix `audit-fix: ` spends no repair try.
+  - `Escalate`: the repair round of today runs. At `workflow.retry_ladder.stage` `enforce`, its first dispatch is the raised build with the L6 digest.
+  - `Stop`: the next phase is retro. The reason has the hand-off prefix and `audit_fix_exhausted`, so `sealHandedOff` seals the cycle `handed-off` with the salvage pointer.
+  - Any other result, a handler error (a WARN line), no registered handler, a system halt and a fixability stop keep the branch of today.
+- The round chooses the rung only when the branch is a repair round. It asks the handler again at each later audit FAIL of the cycle, also before retro. Only the record of the handler knows that an escalation failed. The choice moved from the first tdd or build dispatch (`ladderForDispatch`) to this round, so the dispatch no longer records `LADDER_AUDIT_FIX`. `Orchestrator.RegisteredRungs` lists the rungs that have a handler, and `TestWireOrchestratorDeps_RegistersTheAuditFixHandler` proves that the cycle registers `audit_fix`. Pinned by `TestAuditFixRound_APassedPatchRunsTheAuditAgainAndNoRepairRound`, `TestAuditFixRound_AnEscalationRunsTheRepairRoundOfToday`, `TestAuditFixRound_AFailedEscalationSealsTheCycleHandedOff`, `TestAuditFixRound_ShadowRecordsAndKeepsTheFlow`, `TestAuditFixRound_KeepsTheFlowWhenNothingCanRun` and `TestRunCycle_APassedAuditFixShipsAfterASecondAuditWithNoRepairRound`.
+- **A build floor residual can start the audit_fix round** (`build_floor_residual.go`, [ADR-0158 addendum of 2026-11-02](../adr/0158-a-repair-round-runs-only-for-a-finding-the-lane-can-fix-and-the-auditor-applies-a-small-prescribed-fix.md#addendum-2026-11-02-the-build-floor-residual-source)). `reviewDeliverable` gives each review a new `floorResidualLog` through `ReviewInput`. Two floor checks add a typed `FloorResidual` to it: `coverChangedFunctionFailures` for each refused function, and `explanationDocumentationFailures` for each Changed Areas omission. `ReviewResult.Residuals` carries them.
+  - `rejectAfterCorrections` calls `floorResidualAuditFix` before it aborts a build. The round runs only when each floor failure has a residual.
+  - `floorResidualBlock` makes one defect and one prescription for each residual. `runAuditFix` then runs the round of `auditFixRound` with the source `build_floor`.
+  - A pass delivers the build, a stop seals the cycle `handed-off`, and each other result keeps the abort. Pinned by the `TestBuildFloorResidual_` tests and `TestReviewDeliverable_CarriesTheTypedResidualsOfItsOwnReview`.
+- **A decline to a defer-or-quarantine class ends the cycle after retro** (`reintent_decision.go`). `auditDeclineDefers` holds when `CycleState.AuditDeclineReason` is set and the decision is `defer-or-quarantine`. The audit's declared class gives the decision through the policy table. When the class does not, the retro's `failure-decision.json` gives it. `decideAfterRetro` then returns `PhaseEnd` with the `audit-fail-defer: ` reason, after the floor gates and before the bookkeeping regrade.
+- **The closeout gets the defer that ended the cycle as a value** (`reintent_decision.go`). When the retro decision holds the `audit-fail-defer: ` reason, `carryDefer` copies the category and the `fix_type` of `auditDeclineDefers` into `CycleResult.DeferCategory` and `DeferFixType`. The live path and the resume path both do this. `DeferOf(result)` gives the values to `cycleoutcome`, so the closeout reads no workspace file (`TestRecordAndBranch_TheDeferThatEndsTheCycleIsCarriedOnTheResult`, `TestResumeExecution_TheDeferThatEndsAResumedCycleIsCarriedOnTheResult`). When the reason is a defer but no defer resolves, `carryDefer` writes a WARN.
+  - `deferDecision` has three sources in this order. The first is the declared class of the audit through the policy table. The second is the build's system class, which `failureDossier` computes on each call. It reads the auditor ledger (host evidence) and `build-report.md` (agent-written), never `failure-dossier.json`. The third is a trusted `failure-decision.json`.
+  - All three sources are files that agents write. The host makes sure that each file is fresh for this cycle, but it does not prove the content. Before each retro dispatch on the live path and the resume path, `clearRetroDecisionInput` removes any `failure-decision.json`. Thus only this retro writes the file that the orchestrator reads (`TestDispatch_TheRetroNeverSeesADecisionPlantedBeforeIt`, `TestResumeExecution_AResumedRetroNeverSeesADecisionPlantedBeforeIt`). When the removal fails, `CycleState.FailureDecisionUntrusted` is set, and the defer rule and the retro floor ignore the file (`TestClearRetroDecisionInput_ADecisionTheHostCannotRemoveIsNeverRead`).
+  - A planted read-only `failure-dossier.json` that claims a system class does not defer the item (`TestAuditDeclineDefers_APlantedReadOnlyDossierClaimingASystemClassDoesNotDefer`). `writeDossier` writes through `atomicwrite.Bytes`, which renames a temporary file over the entry. Thus a planted symlink is replaced and its target stays the same (`TestWriteDossier_APlantedSymlinkIsReplacedAndItsTargetIsUntouched`). A failed dossier write is a WARN.
+- **The router cannot overrule a defer** (`decideAfterRetroRouted`). It returns before the router and writes one `routing-decision-<n>.json` with the category, the fix type and the source. One `routing_decision` ledger row binds it. So no router proposal can start a tdd, build or audit round on the same diff. Cycle 1953 is why: the router proposed `retry` after an `intent-malformed` decline, and the cycle ran tdd, a 23-minute build and an identical audit FAIL. Pinned by `TestDecideAfterRetroRouted_Cycle1953ReintentDecisionEndsTheCycle`, `TestRecordAndBranch_Cycle1953ReintentDecisionBreaksTheLoop`, `TestDecideAfterRetro_ADeferDecisionOutranksTheBookkeepingRegrade`, `TestDecideAfterRetro_TheRetroFailureDecisionAloneDefersAfterADecline`, `TestDecideAfterRetroRouted_AFloorHaltOutranksADeferDecision` and `TestDecideAfterRetroRouted_ADeclineWithoutADeferDecisionKeepsTheRetroRoute`.
+- **A FAIL that names only the explanation document re-authors it at Build** (`explanation_correction.go`, [logic-first design §5.14](../logic-first-delivery-design.md)).
+  - `auditFailEnvelope` reads the audit's failure block once.
+  - `explanationCorrectionDocument` locates each defect by its first path-like token.
+  - A token needs a slash or a stem of two or more characters with an extension starting with a letter.
+  - Thus `e.g.` and `2.5` are prose, while `probe.c` is a file. A `:line` or `#L` suffix and quotes or brackets are trimmed.
+  - When every location is `explanationdocs.DocumentPath` and `CycleState.AuditFailReasons` is empty, the FAIL is `explanation-needs-correction`.
+  - `explanationCorrectionEnvelope` narrows a granted envelope to `retry@explanation` or `decline` (`computeRetryEnvelope` stays unchanged; a decline or halt passes through).
+  - `retry@explanation` re-enters Build through `reentryPhase`, skips TDD, keeps the `code-audit-fail` budget, and clamps `retry@tdd`.
+  - Choosing it writes nothing: the round's brief reads the defects from `auditRejectionReasons`.
+  - The first landing copied them into `audit-fail-reason.json` (`recordExplanationCorrection`).
+  - Removing that copy ensures a re-author Build that dies before re-audit is digested from its own failure.
+  - `seedAuditRepairContext` adds `CtxKeyExplanationReauthor` to that round's Build dispatch on both roots, scoping the prompt to the document.
+  - Any defect located elsewhere keeps today's routing.
+  - Pinned by `TestDecideAfterAuditFail_AnExplanationOnlyFailReauthorsAtBuildNotTDD`, `TestDecideAfterAuditFail_AMixedFailKeepsTDD` and `TestRunCycle_AnExplanationOnlyAuditFailReDispatchesOnlyTheBuildReauthor`.
+- **A passing audit's `NEEDS_CORRECTION` is a document-only rung, not a FAIL** (`explanation_correction_rung.go`, X2, [logic-first design §5.15](../logic-first-delivery-design.md)).
+  - Both dispatch roots call `decideExplanationCorrection` after the audit FAIL decision. The trigger is a PASS or WARN audit whose `## Explanation Documentation` reads `NEEDS_CORRECTION` (`pendingExplanationCorrection`).
+  - The rung appends the Evidence to `CycleState.ExplanationCorrections`, sets `ExplanationCorrectionActive` and schedules Build.
+  - `seedAuditRepairContext` gives that Build `CtxKeyExplanationReauthor` and `CtxKeyExplanationCorrection`. The brief lists the document lines the Evidence cites, then the Evidence (`explanationCorrectionBrief`).
+  - The Build that completes clears the flag, and the audit runs again on the corrected document.
+  - The budget is the `MaxRetries` of `policy.CategoryExplanationCorrection` (default 1), never `code-audit-fail`. Each round emits INFO `ORCHESTRATOR_EXPLANATION_CORRECTION_RUNG`. A spent budget ships the verified code with WARN `ORCHESTRATOR_EXPLANATION_CORRECTION_EXHAUSTED`.
+  - A FAIL verdict never takes the rung. `dossierParams` copies the rounds into the dossier.
+  - Pinned by `TestRunCycle_ANeedsCorrectionOnAVerifiedBuildCorrectsTheDocumentOnceAndShipsWithNoAuditFail`, `TestRunCycle_ANeedsCorrectionPastItsBudgetShipsTheVerifiedCodeAndSignalsTheExhaustion`, `TestRunCycle_TheCorrectionBudgetComesFromTheFailurePolicy`, `TestRunCycle_AFailingAuditWithANeedsCorrectionReviewTakesTheFailRouteNotTheRung`, `TestResumePath_ANeedsCorrectionOnAPassingAuditTakesTheSameRung` and `TestRunCycle_TheDossierRecordsEachCorrection`.
+- **A post-Build writer that leaves the explanation stale routes back to Build; it does not abort** (`build_explanation_handoff.go`).
+  - After a later source writer (tdd in an audit-repair round, test-amplification), both dispatch roots check `explanationRefreshEligible` and call `explanationdocs.RefreshResult`.
+  - Such a writer can change the whole-diff digest without changing the material behavior the Builder documented.
+  - The host re-seals its snapshot once the writer's deliverable is final.
+  - Each root passes the outcome to `routeAfterExplanationRefresh`, which schedules what it returns or aborts with what it returns.
+  - A material-scope change (`requiresBuild`) re-enters Build, unbudgeted, so the Builder rewrites the rationale.
+  - A failure classed as content (`errors.Is(err, explanationdocs.ErrContent)`) re-enters Build for re-authoring: missing, malformed or oversized docs or Changed Areas drift.
+  - When every legal successor of the writer leads to Build (`StateMachine.everyPathReaches`), the round is free.
+  - TDD's only successors are build-planner and build, so Build runs anyway and re-validates the document.
+  - Any other writer spends one `AuditRepairAttempts` from `code-audit-fail`, read from `computeRetryEnvelope` (legal only while it offers `retry@build`).
+  - That bound keeps a post-Build writer from looping.
+  - A spent budget aborts as `ErrCycleLevelFailure` (`wrapCycleLevelError`), ending the cycle so the batch continues.
+  - The message names the envelope's reason (`… no explanation re-author round left: retry budget spent for code-audit-fail (2/2)`).
+  - A binding or unreadable failure (activation, host snapshot, git, Build report, non-regular doc, manifest write) is not `ErrContent` and aborts raw.
+  - Every taken round emits one WARN `phase.outcome` `ORCHESTRATOR_EXPLANATION_REAUTHOR_ROUTED` with `fields.next` set to Build and `fields.charged`.
+  - A charged round adds `fields.attempt` and `fields.envelope`.
+  - `Event.Attempt` stays unset because a routing disposition is not a dispatch try, and `Verdict` stays empty so the dashboard skips it.
+  - `routeAfterExplanationRefresh` may spend, signal and print, so it is a command rather than a query.
+  - The rung never sets `AuditRepairActive`.
+  - In cycle 1822's shape an audit had already spoken, so the flag was true and Build carries that audit's brief.
+  - A round before any audit leaves it false, and Build carries no repair brief.
+  - `archiveRepairPrompts` numbers archives by `AuditRepairAttempts`.
+  - A free tdd round keeps the repair round's number (`build-prompt.round1.txt`); a charged round archives as `round<N+1>`.
+  - `explanationdocs.checkBuild` classifies content verdicts and faults on separate channels; this package only disposes of them.
+  - Pinned by `TestApplyPostReviewGuards_AStaleCitationAfterTDDRoutesToBuildWithoutSpendingTheBudget`, `TestApplyPostReviewGuards_AStaleCitationAfterABudgetedWriterSpendsOneRepairAttempt`, `TestApplyPostReviewGuards_ABudgetedWriterPastItsBudgetEndsTheCycleNotTheBatch` and `TestApplyPostReviewGuards_BindingMismatchStillAbortsAsBatchFatal`.
+  - Pinned also by `TestRunCycleFromPhase_AStaleCitationAfterAResumedTDDRoutesToBuildWithoutSpending`, `TestRunCycleFromPhase_AResumedRefreshAbortStopsBeforeBuild`, `TestApplyPostReviewGuards_AMaterialScopeChangeAfterAWriterRoutesToBuildWithoutCharge`, `TestRunCycleFromPhase_AResumedMaterialScopeChangeRoutesToBuild` and `TestStateMachine_EveryPathReaches`.
+- **A FAIL that only deterministic gates forced repairs at Build, led by the gate's remediation** (`audit_gate_remedy.go`, [incident](../../incidents/2026-10-07-cycle-1828-gate-forced-fail-earned-no-repair-and-halted.md)).
+  - `auditGateRemedies` is the one table of the audit's deterministic gates.
+  - Each row holds the diagnostic's stable prefix, the one-step remediation and `isStaticReading`.
+  - For skills-drift, the remediation runs `EVOLVE_WORKTREE_ROOT=<worktree> go run ./cmd/evolve skills generate` in `<worktree>/go`.
+  - Every derived block declares `gateDerivedClass` (`code-audit-fail`).
+  - `gateFailureBlock` derives a `phasecontract.FailureBlock` from `CycleState.AuditFailReasons` only when deterministic gates alone forced FAIL over a PASS or WARN narrative.
+  - Each defect reads `<remediation> — <diagnosis>`; any other reason or missing conflict record gives no block.
+  - A reason carrying `HarnessRedClauseMarker` (an EGPS red the harness cannot run) is no gate's diagnosis.
+  - `auditFailEnvelope` uses the derived block only when the audit report declares no block of its own.
+  - It narrows a granted envelope to `retry@build` or `decline` (`gateRemediationEnvelope` through `narrowRetryEnvelope`, shared with `explanationCorrectionEnvelope`).
+  - `auditRejectionReasons` renders the derived block first under the same condition so the repair brief and adjudicator lead with remediation.
+  - A declared block keeps the brief it had.
+  - The table lives in `core` because the retro floor reads it too, and `phases/audit` renders remedies from `AuditGateRemedy` and `HarnessRedClauseMarker`.
+  - `AuditGateOf` is exported so `phases/audit/audit_gate_remedy_binding_test.go` can feed every real producer's diagnostic through it.
+  - Pinned by `TestAuditGateFail_SkillsDriftOverPassNarrativeGrantsOneBuildRepairLedByItsRemediation`, `TestAuditGateFail_TheDerivedRouteIsRetryAtBuild`, `TestAuditGateFail_AFailNarrativeBesideAGateDiagnosisDerivesNothingAndKeepsTheFloor` and `TestAuditGateFail_AHarnessRedEGPSEarnsNoRepairAndKeepsTheHalt`.
+  - Pinned also by `TestResumePath_GateForcedAuditFailRepairsAtBuildWithinTheBudget`, `TestAuditFailEnvelope_AnAuditorDeclaredClassKeepsItsFullEnvelope`, `TestAuditRejectionReasons_AnAuditorDeclaredBlockKeepsTheDerivedGateBlockOut` and `TestGateFailureBlock_DerivesTheClassOnlyWhenGatesAloneForcedTheFail`.
+- **Round-scoped audit artifacts** (`audit_round_artifacts.go`).
+  - The auditor persona pre-writes `acs-verdict.json`, and `audit.Classify` honors a pre-staged file.
+  - Every audit re-dispatch (repair round, bookkeeping regrade, ship-error recovery, debugger `RERUN_PHASE`) renames `acs-verdict.json` and `audit-report.md` to `*.round<N>.*`.
+  - `supersedePreviousAuditRound` sits in the audit pre-dispatch block of both dispatch surfaces beside `resetFloorFailReason`, never at a branch site.
+  - The round index is the greater of `AuditDispatches` and the count of completed audit phases.
+  - The full design is in [the incident record](../../incidents/2026-09-02-repair-round-stale-acs-verdict.md).
+- **Bookkeeping regrade** (`bookkeeping_regrade.go`, [ADR-0086](../adr/0086-bookkeeping-regrade-microcycle.md)). The classifier owns the reason prefixes (`defect ledger: `, `closure claim without a citation: `, and the anchored `verdict-conflict: auditor narrative=PASS|WARN` record). The producers in `internal/phases/audit` are pinned to these matchers by `phases/audit/bookkeeping_reason_singlesource_test.go`, which feeds real minted diagnostics through them. The target phase resolves through the `bookkeeping-regrade` RecoveryMap key, so catalog config may remap it; the compiled fallback is `audit`.
+- **Blocker breaker** (`blocker_breaker.go`).
+  - It is a pure, deterministic function over a batch's failure digests, run by the loop after each iteration.
+  - Rules in order: `guard-class` (guard aborts fail by construction), `unexplained-failures` (digests without a reason), `identical-fingerprint` (Rule B), and `consecutive-failures`.
+  - The first rule that trips names the halt.
+  - The breaker is task-agnostic: same-task repeats belong to S5 quarantine (`task_retry_ceiling`), so distinct rejections never trip it.
+  - A zero ceiling disables a rule inside `BlockerBreakerConfig`; policy cannot pass zero because a non-positive value keeps the default.
+  - After digest rules, `EvaluateLaneDeferrals` runs `lane-deferrals` over the batch's lane-deferred cycles.
+- **The breaker counts a failure class as one identity.** The `identical-fingerprint` rule counts a digest by its class fingerprint when it has one (`breakerIdentity`). Else it counts the exact fingerprint. An ack of either fingerprint removes the digest from the count ([failure-identity-lifecycle.md §4](../failure-identity-lifecycle.md#4-failure-class-fingerprint)).
+- **A claimed item keeps a readable contract path** (`task_contract.go`). `taskItemRefs` takes each id's path from `fleet_scope_paths`, which is written before the claim. The claim then moves the record into `processing/cycle-N/`, so that path no longer opens. When a pair path is not readable, `taskItemRefs` asks the scope-path resolver again, and the resolver returns the `processing/` path of a claimed item (`inboxmover.ResolveDispatchState`). Before this, cycles 1946 and 1950 told the builder `inbox record unreadable` in every correction prompt, so it never saw the acceptance criteria. Pinned by `TestTaskItemRefs_StalePendingPathReResolvesToTheClaimedRecord`, `TestResolveDispatchState_ProcessingCarriesTheClaimedPath` and `TestScopePathResolver_ClaimedItemResolvesToItsProcessingPath`.
+- **A reason's detail never moves its identity.**
+  - `AssembleFailureDigest` classifies and fingerprints fail reasons with their `cyclestate` detail stripped (`withoutDetails`).
+  - `normalizeReasonForFingerprint` strips it for every caller, including contract-block identity, and `carryover.Summary` strips it from failure-learning records.
+  - Thus a refusal that names its paths keeps one class and one fingerprint across path sets.
+  - Pinned by `TestAssembleFailureDigest_AReasonsDetailNeverChangesItsIdentity` and `TestNormalizeReasonForFingerprint_ContractBlocksShareAnIdentityAcrossTheirDetail`.
+- **Fingerprint ack ledger.**
+  - `.evolve/resolved-fingerprints.json` is an append-only JSON array (`fingerprint`, `resolved_at`, `resolved_by`).
+  - `LoadResolvedFingerprints` feeds `BlockerBreakerConfig.AckedFingerprints`.
+  - It is written by `evolve loop --reset --fingerprint` (`AppendResolvedFingerprint`) and `ConsumePipelineDefectFingerprint`.
+  - `ConsumePipelineDefectFingerprint` parses the fingerprint from an item's `consumed_by` text and falls back to its auto-filed `notes`.
+- **Boot recovery** (`boot_preflight.go`).
+  - A leak into the main tree makes later cycle tree-diff guards FAIL until someone stashes by hand.
+  - `runLoop`'s boot path calls `QuarantineDirtyTree`, which moves leaked tracked source into a named stash (`git stash pop` recovers it).
+  - It also calls `ShipSHAMismatch`, which reports `SELF_SHA_TAMPERED` drift at boot instead of only at ship.
+  - The wiring lives in `cmd/evolve/cmd_loop_boot_recovery.go`.
+- **A red composed gate runs on main before a re-audit** (`composed_gate_attribution.go`).
+  - `declineComposedGates` reads the named failed tests of each red gate. `BaseRedAttributor` runs them on main with the gate's flags.
+  - When main also fails each test, `parkOnMainRed` parks the lane and `cycleRun.parkedOr` returns the main-red park error.
+  - An unnamed test, a lane-only red or a base-run error keeps the re-audit.
+  - Pinned by `TestComposedGate_ARedThatMainAlsoFailsParksTheLane`, `TestComposedGate_ARedOnlyTheLaneHasGoesToReaudit`, `TestComposedGate_ABaseRunErrorKeepsTheRouteOfToday`, `TestComposedGate_ARedWithNoNamedTestIsNotRunOnMain` and `TestComposedGate_OneRedOnEachSideParksOnlyWhenEveryGateIsRedOnMain`.
+  - Pinned also by `TestComposedGate_ARedThatMainAlsoFailsEndsTheCycleAsParkedOnEachRebaseRoute`, `TestComposedGate_AResumedShipThatParksReturnsTheParkError`, `TestComposedPark_TheCycleEndsWithTheMainRedParkError`, `TestComposedPark_AnUnparkedCycleKeepsItsError` and `TestComposedPark_ADefaultBaseRunnerRunsGoTest`.
+- **Build handoff floor** (`build_floor_reviewer.go`).
+  - Deterministic checks run during Build verification so a red floor triggers a bounded in-phase correction before audit and review.
+  - The reviewer is `BuildHandoffFloor.Review`, which owns policy only; each check is a `BuildFloorCheckFn` (`DefaultBuildFloorChecks` in production).
+  - The engine composes:
+  - `RemovalClaimFailures`, `PlaceholderTokenFailures` and `personaBudgetFailures`, which run outside `changedPackageFloorChecks` because zero-package diffs return early.
+  - Both deletion-only builds and persona-only lanes produce zero packages.
+  - `testAuditFailures` (`build_testaudit_check.go`), the test-audit ratchet on the changed packages. Main CI ran `TestTreeRatchet` alone, so three lanes shipped an `error-text-match` finding with no baseline row and turned main red ([incident](../../incidents/2026-11-20-a-lane-shipped-error-text-tests-and-turned-main-red.md)).
+    - **The paths** come from `worktreePathsSince` with `--no-renames`. A moved package keeps its old path, so the floor reports its stale rows. A git error gives one floor line. The check never passes on a path list that it cannot read.
+    - **The scope** is `testaudit.AuditScope`. A changed package goes to `testaudit.CheckPackages`, which gives the same rows as `CheckTree` for that package. The config comes from `testaudit.LoadConfig` on the worktree, so a lane is judged by its own config. A worktree with no audit config is skipped.
+    - **A change to the audit rules, the config or the central baselines** sets `Whole`. The floor then runs the `./internal/testaudit` package in the worktree through `buildSelfCheckRunner`. That run checks the whole tree. Thus a red row on main in an untouched package also blames the lane. This case is rare and console-routed.
+    - **The lines** tell the lane what to do. A new finding: remove the weak pattern, because Rebaseline refuses new rows. A stale row: run `evolve test audit --rebaseline <package>`. The kind is read with `errors.Is` and `errors.As`, never from the message text. Pinned by the `TestStaticBuildFloorChecks_*TestAudit*` tests and `TestTestAuditFailures_*`.
+  - `docsFloorWarn`, the [ADR-0077](../adr/0077-docs-floor-for-architecture-changes.md) floor. It labels with the blocking-grade classifier `docsfloor.IsArchitectureClass`, which drops test-only diffs (the WARN's main false positive), but its verdict stays WARN.
+  - `commentFloorFailures` (`comment_floor.go`), the comment regrowth guard.
+    - It counts added comment lines across the diff with `commentaudit.AddedAcrossDiff` (`--no-renames`), so moved or renamed comments are spared.
+    - Nothing under `docs/` is code, so archived ancestor predicates under `docs/private/research/` add no comment (`TestCommentFloorFailures_AnAdoptedAncestorsArchivedPredicatesAddNoComment`).
+    - Its stage is `policy.json` `comment_floor.stage` (`CommentFloorConfig`, compiled default `shadow`), read with `config.GateStage`.
+    - Shadow WARNs, enforce rejects with every added line named, off is silent, and an unknown word is off with a WARN.
+    - An unreadable diff fails open with a WARN, and git errors stay in the error without printing.
+    - `changedWorktreePathsSince` lists paths with `-z` so non-ASCII names keep git's raw path.
+    - Pinned by `TestCommentFloorFailures_ACommittedBuildIsJudgedAgainstItsBase`, `TestCommentFloorFailures_WithoutAPolicyBlockItOnlyShadows`, `TestCommentFloorFailures_ANewFilesPackageDocIsNotAdded` and `TestCommentFloorFailures_AnUnreadableDiffFailsOpen`.
+    - Pinned also by `TestCommentFloorStage_AnUnknownWordIsOff`, `TestWorktreeGit_CarriesGitsOwnErrorInsteadOfPrintingIt`, `TestChangedWorktreePathsSince_NamesANonASCIIPathAsGitStoresIt`, `TestCommentFloorResult_EnforceRejectsEveryAddedCommentByName`, `TestCommentFloorResult_ShadowOnlyWarnsAndOffOrACleanDiffIsSilent`, `TestCommentFloorFailures_JudgesTheWorktreeAgainstItsBaseAndSparesAMovedComment` and `TestDefaultBuildFloorChecks_RunsTheCommentFloor`.
+  - `testrefsFloorFailures` (`testrefs_floor.go`), the named-test baseline floor against the base: `testrefs.CheckAgainstBase` reads `baseline.json` at the base and on disk. It refuses each row that the base did not hold. So a lane cannot add a row for a doc that cites an absent test. A base without a baseline is silent, and an unreadable base or module prefix fails open with a WARN. Pinned by `TestTestrefsFloorFailures_RefusesABaselineRowThatTheBaseDidNotHold`, `TestTestrefsFloorFailures_IsSilentWithoutAWorktreeAndFailsOpenOnAnUnreadableBase` and the wiring proof `TestStaticBuildFloorChecks_RunsTheNamedTestFloor`.
+  - `sizeFloorFailures` (`size_floor.go`), the size-ratchet floor against the base: `sizeratchet.CheckAgainstBase` reads the offender list and the changed `.go` files at the base (`commentaudit.ReadAtBase`). It measures the same files on disk. It refuses a listed function that grew past its base size, and a new function past 50 lines. So a lane cannot regrow a function before the boundary `evolve ratchet tighten` removes the slack. A module without a list at the base is silent, and an unreadable base, diff or module prefix fails open with a WARN. Pinned by `TestSizeFloorFailures_RefusesAListedFunctionThatRegrowsIntoItsSlack`, `TestSizeFloorFailures_IsSilentWithoutAWorktreeOrAListAndFailsOpenOnAnUnreadableBase`, `TestSizeFloorFailures_JudgesAnUncleanWorktreePathAgainstItsModule` and the wiring proof `TestDefaultBuildFloorChecks_RunsTheSizeFloor`.
+    - **The refusal** tells the lane to shrink the function back to its base size and not to edit the list. It does not name the writer, so it sends no lane to run it.
+    - **The module prefix** is `filepath.Rel(worktree, codequality.ModuleDir(worktree))` (`moduleRelPrefix`), so an unclean worktree path still maps `go/p/a.go` to the module.
+    - **No stage dial, by design.** A clean tree passes by construction: every listed function is at or under its allowance at the base. The refusal is exact and cheap to satisfy. A shadow period lets a lane consume slack before the tighten, which is what this floor exists to stop (R4 of the logic-first design). The comment floor has a dial because it started with an existing debt; this floor starts with none.
+  - `LintFloorChecks` (`lint_floor.go`), the golangci-lint floor. It exists because a lane shipped an unchecked `f.Close` in wave 171. The local floor ran no lint, CI failed, and main went red. The check takes a `LintFn` and the composition root injects `commitgate.LintPackages`, the same pattern as `RepoContractFloorChecks`. Thus the manual commit gate and the floor share one runner. Only the build floor runs the judge, so `lintFloorJudge` is not exported and has no `gateregistry` entry.
+    - **The package set** is the changed Go packages (`changedGoTestPackages`) after `buildTagVisiblePackages`. The lint uses the `go/.golangci.yml` that CI uses. It does not use `ciparity.TierScope`, because CI lints every package.
+    - **A finding** is a floor RED. The line names the packages, each `file:line` of the finding (the text is cut at 1500 characters) and the `golangci-lint run` command that reproduces it.
+    - **A tool that is missing or fails to run** fails open. The floor writes a WARN, emits the signal `BUILD_LINT_FLOOR_SKIPPED` with `fields.cause`, and passes. The CI lint job stays the backstop. The signal makes a fleet-wide skip visible, for example a version skew between the local tool and `go/.golangci.yml`.
+    - **A lock-wait timeout** is a RED with `class: retryable`, not a pass. The lint did not judge the code, so the line tells the lane to build again.
+    - **The derived floor** (`derived_floor.go`) is `DerivedFloorChecks`. It takes a `DerivedRunFn`, which binds a generator to the worktree, and the composition root injects `core.DerivedWorktree(worktree).Run`. It calls `StaleDerivedFindings` on the paths of the floor diff, and the ship gate calls the same function. The rules are in [internal-derived.md](internal-derived.md). A check that cannot run fails open with the signal `BUILD_DERIVED_FLOOR_SKIPPED`. Pinned by the `TestDerivedFloor_` tests and `TestProductionBuildFloorChecks_CorrectsAStaleDerivedFileByItsGenerateVerb`.
+    - **The cost** was measured on 2026-11-14: a warm run on `./internal/core ./internal/commitgate ./internal/derived ./cmd/evolve` took 8.4 seconds of wall time. A run on one small package took under 1 second. Pinned by the `TestLintFloor_` tests and `TestProductionBuildFloorChecks_CorrectsALintFindingByFileAndLine`.
+  - `changedPackageFloorChecks`, which reuses the post-build selfcheck machinery (`floorTestPackages` → `runBuildSelfCheck`). Packages enrolled in `.apicover-enforce` run once, under the coverage-instrumented pass in `apicoverNamingFailures`. That pass doubles as their selfcheck and applies CI's apicover naming floor at handoff. The rest take the plain selfcheck. The floor writes `build-selfcheck.json` for the ACS toolchain gate. The advisory binding skips its duplicate run when the floor is enforced, so one build has one go-test pass.
+    - **The floor package set** is built by `floorTestPackages`. It takes the changed Go packages and adds the owner package of each changed non-Go file under `go/`, found with `changedpkgs.PatternOf`. Thus a lane that changes only a fixture or an embedded file runs the tests of that package. Changes to `go.mod`, `go.sum`, `vendor/` and the module root are left to the composed gates and CI. The cover-changed floor, the lint floor and the covering-tests artifact keep `changedGoTestPackages`, because a data file has no statements. The repo-contract data rows select data that is read across packages, so the two rules do not overlap; the advisory `buildSelfCheck` stays Go-only.
+  - The floor reads `go/.apicover-enforce` and `go/.cover-strict` from the base and from the tree together (`baseAndTreeList`, `floor_lists_base.go`, 2026-10-21). `floorListRegressions` (`floor_lists_regression.go`) refuses a lane that drops a base line or lowers a base floor. It also refuses a `.cover-strict` line that does not parse. An unreadable base WARNs, and the floor judges the tree list alone (gate-input-inventory D3). (TestEnforcedPackages_ABuildCannotDropAPackageFromTheBaseList, TestCoverChangedFailures_TheStrictFloorsOfTheBaseStillBindAfterTheBuildLowersThem, TestFloorListRegressions_RefusesADroppedOrLoweredLineAndAcceptsARaise)
+  - **Floor parity** (`build_floor_retake.go`, test-system §4.5). `floorScopedPackages` applies `ciparity.TierScope` before the unit run. Thus the floor does not run an env-exclusive package under a live loop, the same as the audit tier. It writes a NOTE with the backstop.
+  - `retakeFloorRun` retakes one red run once, under the integration-tier lock (`flock.LockWithin` on `ciparity.TierLockPath`). A lock that is not available runs the retake unserialized, with a WARN. The unit run (`retakeSelfCheckFailures`), each added tag-gated package and the coverage run (`coverPlan.retake` in `scopedCoverProfile`) use it.
+  - `emitFloorRetake` emits WARN `BUILD_FLOOR_RETAKE_GREEN` or `BUILD_FLOOR_RETAKE_RED` with `fields.pkg`, `fields.tests` and `fields.retake`. It writes the same line to stderr. `floorFailureDiagnostic` keeps the lines of `goTestFailureLines` first, then the tail, in the 400-byte bound. These lines are each `--- FAIL:` line and each `FAIL <package>` line. Pinned by `TestChangedPackageFloorChecks_AOneOffRedIsRetakenAndTheBuildGoesOn`, `TestChangedPackageFloorChecks_ASecondRedFailsTheFloorAndNamesTheTest`, `TestScopedCoverProfile_AOneOffRedIsRetakenUnderTheTierLock`, `TestFloorFailureDiagnostic_KeepsTheTestNameBefore10KBOfLaterOutput` and the journey `TestBuildFloorJourney_Cycle2151_AOneOffRedIsRetakenAndTheBuildGoesOn`.
+  - **The retake controller** (`build_floor_retake_controller.go`, cycle 2724). `retakeFloorOutcome` holds the integration-tier lock. It calls `planFloorRetake`, and the retake runs only if `admit` grants it.
+    - `ledgerStop` ends the retakes when two runs at one tree (`floorTreeFingerprint`) gave the same failure lines (`floorFailureSignature`, class `deterministic`). It also ends them when the cycle reaches `gates.floor_retake_budget` (class `budget_exhausted`).
+    - `loadStop` skips a retake while `floorHostPressure` reads a load for each core over `gates.floor_retake_load_per_core` (class `host_load`).
+    - A skip emits WARN `BUILD_FLOOR_RETAKE_SKIPPED` with `fields.class` and returns `floorRetakeSkipped`. The first red stands in the unit, tagged and cover floors.
+    - A red retake signal carries `class=deterministic` or `class=varying`. The ledger is in the memory of the process.
+    - Pinned by the `TestFloorRetake_*` tests and the replay of cycle 2707. Design: [build-floor-retry-controller-2026-11](../../research/build-floor-retry-controller-2026-11.md).
+  - **A new test gets no retake** (`build_floor_newtests.go`, 2026-11-14). The floor of cycle 2353 ran a new test red twice. Each retake was green, so the build went on. Ship ran the same package once and refused it.
+  - `DefaultBuildFloorChecks` reads the changed files and the `addedtests.Groups` result one time (`withFloorAdded`). This is the derivation that ship uses. `retakeFloorOutcome` takes the packages that its run covered. A green retake is `floorRetakeNewTestRed` when a `FAIL` line of the first run names a covered package with an added test.
+  - That outcome emits WARN `BUILD_FLOOR_FLAKY_NEW_TEST` with `fields.pkg`, `fields.tests`, `fields.retake=green` and `fields.class=flaky_new_test`. The plain run, the tagged run and the cover run (`coverPlan.retake`) all honor it. A package without an added test keeps `BUILD_FLOOR_RETAKE_GREEN`.
+  - The correction is the first line of the failure output (`attachCorrection`). `floorFailureDiagnostic` and the enforced renderer cut only the text after it (`splitCorrection`). A long red keeps the test name and the reason.
+  - If the changed files cannot be read, the floor keeps the old rule and writes a WARN. If no base SHA is known, it keeps the old rule and writes no WARN.
+  - Pinned by `TestDefaultBuildFloorChecks_AGreenRetakeDoesNotClearATestTheCycleAdded`, `TestDefaultBuildFloorChecks_AnInheritedTestKeepsTheGreenRetake`, `TestScopedCoverProfile_AGreenRetakeOfANewTestFailsTheCoverPath`, `TestFloorAdded_NewTestRedsByCallerShape`, `TestAddedTaggedTestFailures_AGreenRetakeOfANewTaggedTestIsRed`, `TestUnitTestFloorJudge_AGreenRetakeOfANewTestIsRed` and `TestCoverChangedFloorJudge_AGreenRetakeOfANewTestIsRed`.
+  - **Floor convergence** (`floor_convergence.go`, test-system D4.5.4). `floorConvergence.observe` keeps the findings of the last two floor rejections. `floorFindingsConverge` is true when the later set has fewer findings, or the same number with a finding that the earlier set lacks. Findings compare after `normalizeReasonForFingerprint`, and `grant` gives one further correction, up to `RetryConfig.FloorConvergenceRounds`, and emits INFO `BUILD_FLOOR_CONVERGING`. `cycleRun.raiseOrGrant` and `resumedCorrector.correct` ask the retry ladder first and grant only when it does not raise. Only the Build phase has a bound above 0.
+  - `resumedRejection` marks a rejection of the resume gate. `resume_execution.go` records a coded FAIL (`rejectedOutcome`) for it. The single helper `failPhase` records the outcome and calls `recordFailureLearning`, so the digest and the retrospective see a resumed rejection. The same helper serves the typed end, the dispatch error, the non-canonical verdict, the untyped review error and the Build explanation refresh abort. The no-runner end and the ledger-append end only record the outcome, as the fresh path does. See [checkpoint and resume](../checkpoint-resume.md).
+  - `addedTaggedTestFailures` runs every added test package under its declared build tags.
+    - It uses the same seed (`changedpkgs.ChangedFilesChecked`) and grouping (`addedtests.Groups`) as ship's added-test backstop.
+    - Each package runs under `addedtests.PackageTimeout` (20 min), which `repoContractTestTimeout` aliases.
+    - Thus the floor is never stricter than a later gate running that package (`taggedTestArgs`, 2026-09-30).
+    - At 120 s the floor killed cycle 1763's `-count=50 -race` predicate, and the lane edited the floor to survive.
+  - **The floor runs in two stages** (`build_handoff_floor.go`, plan S6). Each `BuildFloorCheck` has `Run` for Stage A and optional `Tests` for Stage B.
+    - Stage A holds cheap static checks: protected surface, explanation documentation, removal claims, placeholder tokens, persona budget and docs lint. It also checks comment floor, size floor, floor lists, scope delta, gate classifier and lint. The derived files check joins this list in `productionStaticFloorChecks`. `StaticBuildFloorChecks` holds the engine part.
+    - `BuildHandoffFloor.Failures` runs Stage A and reports all failures together. It runs Stage B (`SuiteBuildFloorChecks` and the repo-contract pack) only when Stage A is green.
+    - `BuildHandoffFloor.StaticFailures` runs Stage A only so an explanation gap skips long tests.
+    - `DefaultBuildFloorChecks` keeps the same order for direct calls: static first, then suite.
+    - Pinned by `TestBuildFloor_StageAReportsAllStaticFailuresTogether`, `TestBuildFloor_AStageARedSkipsTheTestRun`, `TestBuildFloor_AGreenStageARunsTheTestsAfterEveryStaticCheck`, `TestBuildHandoffFloor_StaticFailuresNeverRunTheTests`, `TestMandatoryExplanationReviewer_AnExplanationGapSkipsTheComposedTests` and `TestBuildFloorStages_TheDefaultCheckRunsTheTestsOnlyAfterAGreenStaticStage`.
+
+  **One go-test budget for every floor run (2026-10-05).**
+  - `unitTestArgs` and `coverTestArgs` run under `addedtests.PackageTimeout` too, so all floor `go test` calls and ship's repo contract share one deadline.
+  - Before, the self-check used `-timeout 120s` and the coverage pass used `-timeout 300s`.
+  - A green `./cmd/evolve` takes 105–127 s on the loop host, so the floor killed cycles 1787, 1791, 1792 and 1798.
+  - A floor deadline is the wrong alarm for slow packages; a package wall-time budget check belongs in `cmd-evolve-unit-wall-time-and-package-budget-check`.
+  - `TestGoTestTimeouts_AreTheSharedPackageBudget` (`internal/guards`) fails any `-timeout` or `-test.timeout` in non-test code under `go/internal` or `go/cmd` whose value is not `addedtests.PackageTimeout`.
+  - A go-test argv with no `-timeout` uses Go's 10 m default; `phase_bindings_selfcheck.go` and `addedtests/budget.go` stay on the protected surface.
+  - **Hold time and wait time are separate budgets.** The coverage pass holds `verifylock` while it runs, up to the 20 m budget.
+  - A lane queued behind a hung holder waits at most `verifylock.MaxWait` (15 min, `coverLockWait`), then runs unserialized with a WARN (`verifylock.AcquireWithin`).
+  - Pinned by `TestScopedCoverFunc_BehindAHeldLockWaitsOnlyItsBoundThenRunsUnserialized` and `TestCoverLockWait_IsTheSharedVerificationWaitBound`.
+  - `realGoUnitTest` takes no lock, and a sandboxed lane pane cannot open the lock file (`verifylock-unreachable-from-sandboxed-pane`).
+  - Pinned also by `TestUnitTestArgs_RunAChangedPackageUnderTheSharedBudget`, `TestCoverTestArgs_RunTheCoveragePassUnderTheSharedBudget` and `TestTaggedTestArgs_RunAnAddedPackageUnderShipsBackstopBudget`.
+
+  The changed-path set is derived once per handoff (`changedFloorPaths`) and passed down, so path-driven engines judge one diff with one `git diff`.
+- **Protected-surface floor** (`ProtectedSurfaceFloorChecks`). It asks the ship tripwire's question (`ship/integrity.go` `verifyNoControlPlaneEdits`) at the one phase that can act on it. The membership predicate (`guards.IsProtectedSurface`) is injected by the composition root because `guards` imports `core`. The floor holds a shell-written protected file at `shadow` and `enforce` when `workflow.build_floor` is on; ship holds it when off (`TestAShellWrittenProtectedFileIsHeldByTheBuildFloorAndTheShipTripwire`, [llm-isolation.md](../llm-isolation.md) §9.3).
+- **Gate classifier floor** (`GateClassifierFloorChecks`, X15). It gives the build diff since the cycle base and untracked paths to `gateclass.Classify`. Each flag is one floor failure and emits `HEALING_I10_VIOLATION`. A git error fails the floor. It passes no protected predicate because the protected-surface floor reports those paths ([internal-gateclass.md](internal-gateclass.md)).
+- **Scope-delta floor** (`ScopeDeltaFloorChecks`, `scope_delta_floor.go`, [ADR-0087](../adr/0087-scope-delta-adjudication.md)). At build exit it classifies each changed path against the lane's scope with `scopedelta.Classify`. It emits `ORCHESTRATOR_SCOPE_DELTA` and writes one stderr line per out-of-scope path without blocking.
+  - `LaneDeclaredFiles` reads `files` from `.evolve/inbox/processing/cycle-N/`, filtered by `committedset`. `SiblingLaneFiles` finds sibling `runs/cycle-*` lanes sharing `goal_hash` (`cross-lane`).
+  - `ClassifyLaneChanges` (`lane_scope_assembly.go`) builds `scopedelta.Scope` and runs `Classify` on changed paths, shared with `evolve cycle scope-delta`.
+  - An unreadable claim file errors rather than returning a partial list (`TestLaneDeclaredFiles_AnUnreadableClaimFileRefusesThePartialScope`).
+  - `guards.IsProtectedSurface` is injected by the composition root and marks paths as `boundary`.
+  - The signal is `gate.passed`: WARN for carve and refuse, INFO for computed closure, sent to `ReviewInput.Signals`.
+  - Cycles without declared files, worktree, or project root report nothing; unreadable claim dirs WARN and unreadable pins drop only sibling detection.
+  - Pinned by `TestScopeDeltaFloorChecks_ReportsEveryOutOfScopePathWithOneCodedSignal`, `TestScopeDeltaFloorChecks_IsSilentWithoutAScopeToCompareAgainst`, `TestScopeDeltaFloorChecks_AnUnreadablePinLosesTheWaveNotTheReport`, `TestClassifyLaneChanges_JudgesEveryChangedPathAgainstOneAssembledScope`, `TestSiblingLaneFiles_SameWaveOnlyAndWarnsOnACorruptPin`, `TestLaneDeclaredFiles_FollowsThePinAndCountsEveryClaimWithoutOne`, `TestReviewInputFor_TheOrchestratorHandsItsSignalCenterToTheFloor` and `TestProductionBuildFloorChecks_ReportsAScopeDeltaThroughTheComposedFloor`.
+- **Repo-contract floor** (`RepoContractFloorChecks`, `repo_contract_floor.go`).
+  - It runs `repocontract.Packages()` at build exit so lane-caused reds return to build correction before audit (cycle 1745).
+  - `RepoContractPackFn` is injected by the composition root as `ship.RunRepoContractPack` because `phases/ship` imports `core`.
+  - `repocontract.PackRuns(gate, root)` gates execution on `gates.repo_contract_gate` (default `enforce`; unset/`off` disable; typos enforce) and `<root>/go/go.mod` declaring `github.com/mickeyyaya/evolve-loop/go`.
+  - Foreign modules (such as #711 `e2e.local/fixture`) skip; deleted guard suites fail red (`pattern …: no such file or directory`).
+  - Unreadable or unparseable policies WARN and run the pack.
+- **The project root of the repo-contract floor.** `RepoContractPackFn` takes project root and worktree; passing `ReviewInput.ProjectRoot` writes greens to the shared verdict store ([internal-testverdict.md](internal-testverdict.md), `TestRepoContractFloorChecks_HandsThePackTheProjectRootOfTheSharedVerdictStore`).
+- **The pack wall time in the floor WARN.** `RepoContractFloorJudge` measures wall time; `unnamedPackExit` logs it beside the floor deadline (`TestUnnamedPackExit_NamesThePackWallTimeAndTheFloorDeadline`, `TestRepoContractFloorChecks_AnUnnamedExitWarnsWithTheWallTimeOfItsRun`).
+- **The changed paths of the repo-contract floor.** Plan: `docs/plans/data-file-test-floor-2026-11.md` (PR 1514).
+  - `RepoContractPackFn` receives changed paths from `floorPaths` so data-only edits (such as `.github/workflows/required.yml`) run matching data rows.
+  - Unreadable paths WARN and pass `repocontract.UnknownChange()` to run the coarse set.
+  - Pinned by `TestRepoContractFloorJudge_AWorkflowOnlyWorktreeRunsTheTestsThatReadIt`, `TestRepoContractFloorJudge_AGoOnlyWorktreeHandsThePackOnlyGoPaths` and `TestRepoContractFloorJudge_AnUnreadableChangeRunsTheCoarseSet`.
+- **Build explanation floor.**
+  - `MandatoryBuildHandoffFloor()` runs in the mandatory reviewer outside optional seams so callers cannot replace it.
+  - `NewExplanationLifecycleReviewer` runs last in the production chain and seals Build output only after earlier reviewers approve.
+  - `guards/integrity_surface_explanation_callsites_test.go` parses lifecycle vocabulary from function declarations in `build_explanation_handoff.go`.
+- **The seal writes the blocker record beside the failure digest** ([internal-cycleblocker](internal-cycleblocker.md)).
+  - `AssembleFailureDigest` calls `writeBlockerRecord` (`failure_blocker.go`) after `persistFailureDigest`.
+  - `floorCheckTags` (`build_handoff_floor.go`) returns the `[tag]` of each line after `floorFailureSeparator` in a floor reason. It skips a hexadecimal identifier.
+  - It reads the raw reasons of `audit-fail-reason.json`. The class is the first two segments of the digest fingerprint.
+  - A write failure is an error that names the blocker record.
+  - Pinned by `TestAssembleFailureDigest_WritesTheBlockerRecordBesideTheDigest` and `TestFloorCheckTags_*`.
+- **One named floor, run by the cycle and by both pre-handoff probes** (`build_handoff_floor.go`, [ADR-0117](../adr/0117-pre-handoff-probes-run-the-build-floor.md)).
+  - `BuildHandoffFloor` is an ordered list of `BuildFloorCheck{Name, Run}` whose `Failures` runs all checks and `Review` rejects build handoffs with `Retry` set.
+  - Core owns `MandatoryBuildHandoffFloor()` (explanation-documentation check); the composition root owns composed checks and mounts `WholeBuildHandoffFloor(composed)`.
+  - `WholeBuildHandoffFloor` is what `evolve selfcheck build` and `evolve phase verify build` run.
+  - `Orchestrator.BuildHandoffFloorNames()` walks the mandatory half and every `BuildHandoffFloor` in the chain.
+  - When the explanation half rejects, the mandatory reviewer also runs `floorChecks` and returns one union of failures in check order.
+  - Other reviewers do not run on a floor rejection (`TestMandatoryExplanationReviewer_AnExplanationGapCarriesEveryComposedFloorFailureInOneRejection`).
+- **The TDD handoff floor** (`tdd_predicate_floor.go`, [incident 2026-11-09](../../incidents/2026-11-09-duplicate-ratchet-misses-staged-predicates.md)). `withMandatoryReviewers` puts `tddPredicateFloor` before the mandatory explanation reviewer. Every orchestrator gets it through `WithReviewer` or `NewOrchestrator`.
+  - On a TDD handoff it scans `go/` of the worktree with `internal/testdup`. It rejects with retry each group of equal helper bodies that has a site under `go/acs/cycle<N>/`. No phase after TDD can change that directory, so the copy must leave there.
+  - The correction names the replacement of each copy. `testdup.Group.Wraps` lists the `acsassert` functions that the copy calls. The floor reads `TestingForms` and the `testing.T` functions from `go/pkg/acsassert` of the worktree, so no second list exists.
+  - If every site is in `go/acs/cycle<N>/`, the text says to call the existing helper. If any site is elsewhere, the text says that a test helper of another package cannot be imported. It then does one of four things:
+    - It names the kit function with the same body (for example `acsassert.ExitedPID`).
+    - It names the `testing.T` form of a kit call (for example `acsassert.GoModuleDir`).
+    - It says to inline the copy or to call a `testing.T` kit function that it wraps.
+    - It says to write the statements inside the test function and define no helper function, because a renamed helper is still a copy.
+  - The floor finds the kit function with the same body when it loads the kit. `testdup.NormalizedBodies` gives the normalized body of each kit function that takes a `testing.T`, and the floor compares it with `Group.Body`. No second list exists.
+  - A tree without `go/.test-dup-baseline` is not judged. A baseline or a test file that the floor cannot read gives a `[tdd-floor] WARN` and an approval; the ship ratchet still counts the copies.
+- **The floor runs before the build session closes** (`builder_selfcheck.go`, `builder_selfcheck_receipt.go`, [ADR-0158](../adr/0158-a-repair-round-runs-only-for-a-finding-the-lane-can-fix-and-the-auditor-applies-a-small-prescribed-fix.md) decision 18).
+  - Problem: a floor refusal at the review gate costs a new build dispatch with the full prompt. Wave 148 cycles 2092, 2093 and 2095 failed at the gate after their one correction, on cover-changed and Changed Areas findings.
+  - `WriteSelfCheckReceipt` writes `builder-selfcheck-receipt.json` in the workspace. The receipt holds the tree digest of the worktree (`treefence.Take`, which includes untracked files) and the GREEN result. `evolve selfcheck build` and `evolve phase verify build` write it when the check binds the cycle.
+  - `selfCheckReceiptState` names the receipt for the current tree: `green`, `red`, `stale` (another tree, or a tree that cannot be read) or `absent`.
+  - Only at `enforce`, `cycleRun.builderSelfCheckBeforeClose` gives a build dispatch a `CloseCheck` in `PhaseRequest.BeforeClose`. It gives none when the reviewer chain has no floor.
+  - The check uses the floor list of the reviewer chain (`floorChecks`), so it runs the same checks as the review gate. A GREEN receipt for the current tree skips the floor. The check returns the findings message and a report function.
+  - The bridge calls the report after the paste. The report writes `builder-selfcheck-findings.json` and records `BUILD_SELFCHECK_FINDINGS` with `source: bridge` and `decision: delivered`, or `delivery_failed` and the error. Thus the record says what happened.
+  - At `shadow`, the wait runs no floor, so shadow adds no wall time. `cycleRun.recordShadowSelfCheck` reads the first review of the build after the close. When the gate rejects on the floor and the receipt is not `green`, it records the gate findings with `source: gate` and `decision: would_return_in_session`. It runs no second floor.
+  - The review gate runs the floor again after the session closes. Thus the check changes when the findings reach the builder, not what the gate accepts.
+- **The floor's inputs have one projection.**
+  - `ReviewInputFor(cs, phase, projectRoot)` turns cycle bindings into a `ReviewInput`.
+  - Both dispatch ladders read the worktree from that input, and resume sets `cycle_id` on legacy checkpoints once.
+  - `ReadRunCycleState(workspace, evolveDir)` reads the run's `run.json` mirror first, else `ResolveCycleStatePath(evolveDir)`.
+  - Missing or unparseable files return an error naming the path, never a zero state.
+  - `BuildHandoffProbe{Workspace, EvolveDir, ProjectRoot, Worktree}.Input()` refuses mismatched worktrees and falls back to unbound inputs with a reason.
+- **One fresh session after a session-recoverable end** (`launch_recoverable.go`, [ADR-0044 amendment of 2026-10-11](../adr/0044-unified-phase-recovery-protocol.md)). `LaunchRecoverable(ctx, launch, req, onRecoverable)` is the one retry loop of F31.
+  - It launches once. When the response is `SessionRecoverable` and the context is live, it asks `onRecoverable` for the next request, marks it `FreshSession` and launches once more.
+  - It clears `SessionRecoverable` on the second response, so a caller around it does not retry again.
+  - `LaunchWithFreshSession(ctx, bridge, req)` uses `SameRequest(req)` as the hook. The phase runner passes its postmortem hook.
+  - The phase advisor, the plan judge, the failure advisor and the retry adjudicator use `LaunchWithFreshSession`. Retro, the swarm workers, `subagent` and the chain walk of `bridgechain` use it too.
+  - Pinned by `TestLaunchRecoverable_*` and one `…SurvivesADeadShellFirstSession` test for each caller.
+- **Advisor seams kept in core.**
+  - `AgentIdentity` aliases `advisor.Identity`, so failure advisor and retry adjudicator keep their spelling.
+  - `AdvisorDepthExceeded` returns false (`EVOLVE_ADVISOR_DEPTH` is retired; the mint denylist is the recursion guard, [04-advisor.md](../decomposition/04-advisor.md)).
+- **ShipError has no code-to-class mapper in core.** Each call site in `internal/phases/ship` chooses the class, and `NewShipError` records it verbatim. The table in `apicover_shiperror_test.go` is transcribed from those call sites, so a drift between the table and production is a protocol regression.
+- **Test-side fixtures.** `advisor_fixture_test.go` holds the one rich `RouteInput` the advisor goldens are captured over, rendering every prompt section at once. `apicover_*_test.go` files name and exercise exported symbols for the `apicover` gate ([ADR-0050](../adr/0050-modularization-and-unified-phase-io.md)). Each asserts a real behavior, never `_ = pkg.X` padding.
+- **The handoff floor's text checks** (`build_removal_check.go`, `build_placeholder_check.go`, `build_persona_budget_check.go`).
+  - A removal claim is parsed only from a fenced ```` ```json ```` block with `removedPaths` in the build report or `deliverables/`.
+  - Each claimed path is checked against the worktree and the Git index (`git ls-files --error-unmatch`).
+  - `PlaceholderTokenFailures` refuses any `UPPER_SNAKE_PLACEHOLDER` slot left in the report, one failure per token per line.
+  - The persona budget check runs `./internal/prompts` when the diff touches `agents/evolve-*.md` outside the derived set.
+- **Build-leak recovery** (`recoverBuildLeak`, in `buildleak_recover_test.go` and `leak_ownership_recovery_test.go`).
+  - Non-Claude builders can write into the main tree; recovery moves leaks into the worktree and stages them for `git diff HEAD`.
+  - Tests use `git worktree add` because two-repo fixtures masked directory-rename bugs.
+  - **The parameter objects.** `leakRecovery` carries root, worktree, cycle, baseline, `writeAuthority`, `mainTreeOwnership` and `exempt`.
+  - `Orchestrator.recoverPhaseLeak` builds it from `phaseLeakScope` for both live and crash-resume paths.
+  - Source writers author all paths, scout authors its lane evals, and other phases relocate only untracked non-deliverables.
+  - **The `-uall` listing.** Untracked files come one per line, so `os.Rename` avoids directory collisions, and nested worktrees skip through `isLegitimateMainTreePath`.
+  - **A worktree copy is never overwritten, and a differing main-tree copy is never lost.**
+    - Worktree copies win; identical main-tree copies are dropped.
+    - Differing main-tree copies move to `quarantineDir(projectRoot, cycle)` under `uniqueQuarantinePath` with a WARN.
+    - Unreadable copies fail recovery and keep the main copy.
+    - Pinned by `TestRecoverBeforeReview_ADifferingMainTreeCopyIsQuarantinedNotDeleted`, `TestRecoverBeforeReview_AnIdenticalMainTreeCopyIsDroppedWithoutQuarantine` and `TestRecoverBeforeReview_OwnEvalLeakNeverOverwritesTheWorktreeCopy`.
+  - **Fail, never report clean.**
+    - Main-tree reads retry through `withSnapshotRetries`; failing reads or unrecoverable leaks return false and fail the phase.
+    - `git add -f` stages relocated paths (needed for gitignored files); a stage failure returns false.
+- **Main-tree ownership** (`leak_ownership.go`). N fleet lanes share one main tree, so "absent from my baseline" no longer means "mine". `mainTreeOwnership` is the one Specification that answers "may this lane claim this main-tree path?" Five owner rules key a path to its owner:
+  - `.evolve/evals/<slug>.md` to the item `<slug>`;
+  - `go/acs/cycle<N>/…` (through `acssuite.AncestorCyclePackages`) and `docs/explain/builds/cycle-<N>-<run>.md` (through `explanationdocs.IsCycleChangeRecord`) to cycle N;
+  - a verified active mint to the mint registry;
+  - the dossier `knowledge-base/cycles/cycle-<N>.json` or `.md` to the dossier of cycle N (2026-10-17).
+
+  A lane holds three things:
+  - the items that `committedset.Committed` binds it to (the lane pin, else the top_n of triage, minus deferrals);
+  - the slugs that it materialized in its workspace eval home;
+  - its own cycle number.
+
+  With no pin, no decision and no materialized eval, and with no cycle number, the lane holds everything, which is the single-writer rule.
+  - **Recovery reads `foreignOwner`, whatever the path's git status, and fails closed when nobody live holds the owner.** A path keyed to an owner the lane does not hold is never claimed.
+    - When a live sibling or the mint registry holds the owner (`heldBySibling`), the path stays with one line (`left <path> in the main tree — it belongs to <owner>, not this lane`).
+    - A real cycle's dossier has an owner when its run directory exists; recovery leaves it, while unknown or self dossiers stay leaks.
+    - Sibling ships write dossiers while this lane runs (`TestFilterRealLeaks_AnotherCyclesDossierIsNotThisLanesLeakButItsOwnIs`, `TestRecoverBeforeReview_AShippedCyclesDossierStaysInTheMainTreeAndIsNoLeak`, `TestRecoverBeforeReview_ThisCyclesOwnDossierInTheMainTreeIsStillALeak`).
+    - When nobody live holds it, recovery fails the phase with a WARN naming path and owner; expired sibling leases hold nothing.
+    - Recovery runs on both entry points (`TestRecoverBeforeReview_AKeyedPathNoLiveLaneHoldsFailsRecovery`, `TestRecoveryFailsAPhaseThatLeftAnEvalNoLiveLaneHolds`, `TestRunCycleFromPhase_AnEditToAnUnownedCommittedEvalFailsTheResume`).
+    - Siblings' staged changes to their own committed evals stay untouched before the status switch (`TestRecoverBeforeReview_SiblingsStagedChangesToItsCommittedEvalAreLeft`).
+    - Trade-off: an own leaked edit is left if a live sibling holds it; if none holds it, recovery fails closed.
+  - **Recovery and the guard read one exemption set, `leakExemptions`.** It is built by `mainTreeOwnership.exemptions` from ownership and console lease, then passed in `phaseLeakScope`.
+    - Keyed unowned paths are exempt only when a live sibling holds the owner (`liveSiblingsOf`) or a registered mint holds it.
+    - A console-leased path is exempt. Recovery leaves it with one line, and the guard waives it with its WARN.
+    - A key nobody live holds is still charged to the phase, so the guard is never weaker than before.
+    - An unkeyed path, such as a source file, can have an owner too. The owner is a live sibling of the same goal that names the exact file in its scope, when this lane does not hold it. This closed the inbox item `treediff-guard-worktree-phase-crosslane-residual` (2026-10-20).
+    - Only an exact-file entry counts. A directory entry, such as `go/internal/core`, holds nothing. Real items declare directories often, and a prefix match excused this lane's own leaks under them (independent review of PR #1037).
+    - A sibling counts only when its lane pin has the goal hash of this lane's pin, the sibling rule of `SiblingLaneFiles`. A lane pin without a goal hash gives no exemption.
+    - This lane holds a path that its own declared scope or a closure rule covers. `liveSiblings.declaresAgainst` asks `scopedelta.Classify` with `DefaultClosureRules`, so the scope rule has one home.
+    - The guard does not charge such a path. It WARNs with the path and the holder (`excused: the declared scope of cycle N holds it`). Recovery leaves the path in the main tree with one line. The guard of the sibling charges it.
+    - The trade-off: the sibling's file can be a leak of this lane. Then the sibling's guard charges it only inside its own phase window.
+    - A lane with an unreadable or empty scope holds every unkeyed path. A sibling with an unreadable scope holds none. A WARN names each unreadable scope, so an unknown scope never makes the guard weaker.
+    - A protected surface is never exempt, and with no protected-surface rule (`WithProtectedSurface`) no unkeyed path is exempt. The production orchestrator always has the rule.
+    - Pinned by `TestFilterRealLeaks_OnlyAFileALiveSameGoalSiblingNamesIsNotThisLanesLeak`, `TestFilterRealLeaks_ALaneWithoutAKnownScopeOrSurfaceIsChargedForEveryUnkeyedPath`, `TestRecoverPath_LeavesAPathAnotherLaneHoldsAndNamesTheHolder`, `TestRecoverBeforeReview_ASourceALiveSiblingDeclaresStaysInTheMainTree`, `TestRecoverBeforeReview_ASiblingsDirectoryEntryDoesNotHoldThisLanesLeak` and `TestGuard_APathALiveSiblingDeclaresDoesNotAbortThisLanesPhase`.
+    - The registry is one of the owner rules, so `filterRealLeaks` has no second copy of the mint check.
+    - Crash-resume adopts no console lease, so a leased keyed path no live lane holds fails a resume.
+    - Pinned by `TestRecoverBeforeReview_AConsoleLeasedPathIsLeftJustAsTheGuardWaivesIt`.
+  - **The eval layout has one home.** `EvalFilePath(root, slug)` builds `<root>/.evolve/evals/<slug>.md`; recovery, ownership and `evalgate` all use it.
+- **The recovery baseline is captured per phase, and the dispatch carries it.**
+  - `cycleRun.snapshotMainTree` takes one `git status --porcelain -uall` per dispatch into `dispatchResult.beforeDirty`.
+  - Recovery and the tree-diff guard read that one set at every dispatch, remediation fix, re-run, and resume.
+  - **A failed snapshot is retried, and a phase never runs without one.**
+    - Every main-tree read goes through `withSnapshotRetries`: the guard's pre- and post-phase reads (`retryingDirtyPaths`) and recovery's own `git status` (`readMainTreeStatus`).
+      - It makes 3 tries with 100 ms then 200 ms backoff through `backoffSleep`, and stops when cancelled.
+      - Recovery that still cannot read fails the phase instead of reporting the tree clean.
+      - The guard aborts the phase when its post-phase read, or its re-check after the binary discard, still fails (`abortUncheckedPhase`).
+      - The post-phase check runs before the ledger append, so a leak or an unreadable tree aborts the cycle without recording success.
+    - `defaultGitDirtyPaths` returns git's error instead of an empty set.
+    - When every try fails in a git checkout, `snapshotMainTree` returns `errPrePhaseSnapshot` and skips the phase.
+    - Fresh dispatches abort with that error, remediation rounds void their fix, and resumed dispatches fail resume (`cycleRun.snapshotThenDispatch`).
+    - Only a root without `.git` (`plane.Classify` not-exist) skips the guard; an unreadable `.git` is treated as a checkout.
+    - The checkout decision runs once per cycle (`cycleRun.mainTreeIsCheckout`, shared through `resumeExecution.checkoutDecision`) so deleting `.git` cannot disable guards.
+    - The earlier rule, which degraded to "guard and recovery skipped", let a leak made during a transient failure ship silently.
+    - Pinned by `TestRunCycle_ATransientPrePhaseSnapshotFailureIsRetriedAndTheLeakRecovered`, `TestRunCycle_APrePhaseSnapshotThatKeepsFailingStopsBeforeThePhaseRuns`, `TestRunCycleFromPhase_APrePhaseSnapshotThatKeepsFailingStopsBeforeThePhaseRuns`, `TestRecoverBeforeReview_AFailedSnapshotNeverRecoversAgainstAnEmptyBaseline`, `TestDefaultGitDirtyPaths_ReportsAFailedGitStatus`, `TestCycleRun_RecoveryBaselineNeedsASnapshotOfACheckout` and `TestRecoverPhaseLeak_SkipsAPhaseWithNoPrePhaseSnapshot`.
+  - **The remediation round's observer spans the whole run.**
+    - `cycleRun.snapshotThenRun` takes the snapshot, then `observedRun` starts the observer across the phase (`TestObservedRun_TheObserverWatchesTheWholeRun`, `TestMaybeRemediate_TheGateReRunsOwnLeakIsRecovered`).
+    - Dirt present at phase start is never that phase's leak; later phases no longer sweep earlier residue unless it must not move.
+- **Carry-forward filter** (`carryforward_filter.go`). A deterministic, zero-LLM screen. `CarryforwardCandidateLandable` runs an is-ancestor and `git cherry` patch-id supersession screen, then a real 3-way `git merge-tree --write-tree` dry run, which writes only to the object DB. `ClassifyFleetRebaseCandidate` splits a not-landable answer into already-landed and conflict for ship recovery's fleet-rebase pre-screen (`recoverFromShipError`); `evolve branches audit|prune` uses the same screen. All git goes through the `gitRunner` seam, which `carryforward_filter_test.go` scripts per subcommand (`seamGit`).
+- **The fleet rebase with derived regeneration** (`ship_recovery.go`, [ADR-0049](../adr/0049-concurrent-multi-cycle-execution.md)). `rebaseCycleBranchOntoMain` rebases the cycle branch onto `main` after a peer moved `main`.
+  - It never rebases the project root, and an empty worktree does not rebase.
+  - The result is `ok` for a clean replay. It is also `ok` when each conflict is a derived conflict of the `internal/derived` catalog. Then the rebase regenerates each fired entry once, with the generator of the worktree.
+  - The re-audit binds the regenerated tree, so the tree binding of ship still holds.
+  - A conflict on any other path returns those paths to the debugger. An infra failure or a failed regeneration returns no paths.
+  - The abort runs under a detached context with a 30 s limit. Thus a cancelled cycle context cannot leave the worktree half rebased.
+  - A replayed commit that becomes empty after the regeneration is skipped.
+  - `rebase --continue` runs with `core.editor=true`, so it keeps the replayed message and does not wait for an editor.
+  - A `--continue` that fails means that a later commit conflicts. The loop classifies it again, up to `maxRebaseContinueSteps`.
+  - `unmergedRebasePaths` reads `git diff --name-only --diff-filter=U -z`. Thus each path has the same bytes as the paths that the worktree fence reports.
+- **The inbox stamp of the cycle's own item** (`ship_rebase_inbox.go`). The plane commits `chore(inbox)` stamps to an inbox item on `main`, and the cycle can change or consume the same item. The two edits conflict in the fleet rebase. Before the rebase decides that a path is a real conflict, `inboxStamps.resolve` settles each conflicted file under `.evolve/inbox/` that holds an item of the cycle. `LaneScopeIDs` of the workspace gives the item ids. A fixed rule applies:
+  - If the cycle consumed the item, the file is removed. The consumed copy stays. The cycle's consumption wins only when the index holds the matching `consumed/` copy. A deletion with no consumed copy stays a conflict.
+  - If the cycle changed the item, `mergeInboxItem` merges the JSON field by field. A field that the cycle changed lands. A field that `main` changed stays. When both changed one field, the value of `main` stays.
+  - The merged item must keep the `id` of the item. A `null` item, an item with no `id` and an item with another `id` stay conflicts.
+  - The merged file has compact JSON with sorted keys and no final newline. A plane writer with another layout shows a whole-file diff on `main`. This is accepted.
+  - A conflict on any other path, or on the inbox file of another item, keeps the old result: the rebase aborts and names the path. An empty `id` in the scope owns no item.
+  - A failed git call is never a merge fact. The stage list comes from `git ls-files -u -z`.
+  - If the list, a stage read, a write or `git add` fails, the rebase aborts and the lane is restored. The result is `ok=false`, with no stamped path and no resolved signal.
+  - The replay is never skipped while the index holds a staged change. A `--continue` that fails after a resolve aborts the rebase and keeps the audited commit.
+  - After a resolve, `auditedDrift` proves that the lane keeps its audited code. It merges `main` with the audited commit through `git merge-tree --write-tree`. It then lists the paths where the rebased `HEAD` differs from that merge tree. The list excludes `.evolve/inbox/` and the outputs of the derived entries. A peer that landed the same file, or that edited lines near the lane, gives an empty list, so a correct rebase lands. Code that the rebase lost or changed gives a non-empty list.
+  - If the list is not empty, the lane is reset to the audited commit and the result is `ok=false`. The conflicts are the listed paths and the stamped inbox paths, so the recovery routes to the debugger. If `git merge-tree` or the diff fails, the lane is reset and the result is `ok=false` with no conflict.
+  - `abort` clears the stamped paths. A path appears once in the record, also when several lane commits change the item.
+  - The resolve writes only inbox files. The tree of the code is the same before and after, so the audit binding of the code tree holds.
+  - `rebaseReport.run` is the one place that runs the rebase and publishes `ORCHESTRATOR_FLEET_REBASE_INBOX_RESOLVED` with `fields.paths`. The ship recovery, the re-entry after the debugger and `ReauditCycle` all call it. Each route records the paths in `CycleState.ShipRecoveryStamped`. `ReauditInput.Signals` gives `ReauditCycle` the signal center.
+  - A fail reason names `GIT_FLEET_REBASE_CONFLICT` when the rebase met a conflict (`recoveryReasonCode`). The reason of the ship recovery and the reason of `endAfterDebugger` use it. The digest class is then `ship-rebase-conflict` (`classifyPreClass`). Before, the reason named `GIT_FLEET_REBASE_NEEDED` and the class was `unknown`. The rule comes after the guard-abort and infra rules, so a pipeline fault in the same failure keeps its class.
+  - Pinned by `TestRebaseRecordingConflicts_TheLaneLandsItsOwnInboxItemWithMainsStampsKept`, `TestRebaseRecordingConflicts_TheCyclesConsumptionLandsOverMainsStamp`, `TestRecoverFromShipError_AnInboxStampOnMainIsResolvedAndPublishesItsPaths` and `TestAssembleFailureDigest_AFleetRebaseConflictIsItsOwnClassNotUnknown`, `TestAssembleFailureDigest_AGuardAbortOutranksAFleetRebaseConflict`, `TestShipJourney_AFailedContinueAfterAResolveKeepsTheAuditedCommit`, `TestShipJourney_AFailedStageReadIsNotTheLaneDeletingTheItem`, `TestShipJourney_ADeletionWithNoConsumedCopyStaysAConflict`, `TestShipJourney_AMergedItemThatLosesItsIdentityStaysAConflict`, `TestShipJourney_AnItemEditedByTwoLaneCommitsIsStampedOnce`, `TestFleetRebase_ALostAuditedCodeAfterAResolveRestoresTheLane`, `TestShipJourney_ARealFleetRebaseConflictCycleIsClassedAsAConflictNotUnknown`, `TestShipJourney_ADebuggerThatEndsAFleetRebaseConflictIsClassedAsAConflict`, `TestRecoverFromShipError_APeerThatLandedTheSameFileDoesNotEndACorrectLaneAsLostCode`, `TestRebaseRecordingConflicts_APeerThatLandedTheSameFileIsACorrectRebase`, `TestFleetRebase_DriftNamesTheCodeThatTheRebaseLost`, `TestReauditCycle_AnInboxStampOnMainIsResolvedAndPublishesItsPaths`, `TestResumeFleetRebaseAfterDebugger_AnInboxStampOnTheReentryRebasePublishesItsPaths`, `TestRebaseRecordingConflicts_AnItemAddedByTheLaneAndByMainMergesWithNoBaseStage` and `TestRecoveryReasonCode`.
+- **The post-build normalizer** (`normalizeDerivedProjections`, `phase_bindings.go`). It runs only in the build iteration of `recordAndBranch`, before the audit binds the tree.
+  - It checks each catalog entry whose inputs the cycle changed. It regenerates the entry when the check fails, and stages the outputs of the entry.
+  - The audit iteration then binds the staged outputs with `worktreeContentSHA`. Thus the committed tree is the tree that the audit bound.
+  - A failure only gives a WARN. The docs and skills gates stay the backstop.
+- **Superseded-branch prune** (`prune_superseded_orphans.go`).
+  - `PruneSupersededOrphans` keeps a superseded `cycle-*` ref if checked out (`KeptCheckedOut`) or bound in the continuation registry (`KeptBound`).
+  - A refused `git branch -D` records `KeptDeleteFailed` and continues; errors loading worktrees or the registry abort before deleting any ref.
+  - Pinned by `TestPruneSupersededOrphans_*` and `TestBranchesPrune*`.
+- **Ship is a pure executor; recovery is the orchestrator's job.**
+  - Ship returns a `ShipError`, and `recoverFromShipError` (`ship_recovery.go`) records it and asks `Recover()` for the next phase.
+  - Recovery runs through `StaticPreset.Recover` regardless of dynamic routing stage; it handles errors rather than routing.
+  - It aborts when recovery depth ends, `Recover()` routes to end, or the `ship→X` edge is illegal.
+- **Composition carry-forward** (`composition_carryforward.go`, `composition_scoped_review.go`).
+  - Core owns RUNG 0 and RUNG 2; `cmd/evolve` injects snapshot, gate, verdict writer and scoped reviewer closures through `Option`.
+  - `CompositionFastPathWired` and `ScopedMergeReviewWired` prove wiring (`cmd/evolve/cmd_cycle_composition_test.go`), and `IntersectingHunks` builds payloads.
+  - `identityCarryForward` (`identity_carry_forward.go`, ADR-0105 B3) verifies identical rebases with `treedelta`, runs composed gates, and records `identical-rebase` to the root ledger.
+  - Every rung writes through `<projectRoot>/.evolve/ledger.jsonl` and its evidence store rather than the cycle worktree ([incident](../../incidents/2026-10-06-carry-refused-ledger-verify-f5.md)).
+  - Pinned by `TestCarryRecord_VerifiesAfterItsCycleWorktreeIsRemoved` and `TestCompositionCarry_ChainsFromTheProjectLedgersTipThroughALinkedWorktree` through `identity_carry_export_test.go`.
+  - `carriedAudit` picks the auditor row and requires its base to match the authored base (`TestRouteRebasedExplanation_AByteIdenticalRebaseShipsOnTheCarriedVerdict`, `TestRouteRebasedExplanation_AMainThatMovedBeforeTheAuditStillCarries`, `TestRouteRebasedExplanation_ACarryThatCannotBeProvenReturnsToAudit`, `TestCarriedAudit_ARowNamingNoBaseNeverCarriesEvenOnAnEmptyBase`).
+  - All `MissingComposedGates` sites decline through `declineComposedGates`, emitting `ORCHESTRATOR_COMPOSED_GATE_DECLINED` with bounded `tail_<gate>` fields (`composed_gate_decline_test.go`, `composed_gate_tail_bound_test.go`).
+  - Since 2026-10-21, RUNG 0 is retired (see the ship recovery bullets). Thus only RUNG 2 and the identity carry remain as trip sites of `MissingComposedGates`.
+  - Ship re-proves only `identical-rebase` records (`carry.go`). Thus a RUNG 2 `scoped-review` record does not carry at ship. RUNG 2 has no production reviewer, and stage 7 of the landing-queue plan retires it.
+- **A moved main over an unchanged lane** (`head_moved_rebind.go`, since 2026-10-27). In wave 145, cycles 2058, 2060, 2062 and 2063 each have three or more auditor rows in `.evolve/ledger.jsonl` (counted on 2026-10-28). Each ship found `AUDIT_BINDING_HEAD_MOVED` or `GIT_FLEET_REBASE_NEEDED`, and the router sent the first code to Audit with no rebase.
+  - **Capacity kill** (`ship_capacity.go`). A gate that hits its deadline on an unchanged lane tree gives `REPO_CONTRACT_CAPACITY`. The first kill routes to Ship with no re-audit. A second capacity kill right after a capacity recovery (`cs.ShipRecoveryCode` holds the code) parks the lane: `parkOnCapacity` emits `GATE_REPO_CAPACITY_PARKED` and the recovery aborts. Another recovery in between resets the check, because the tree changed. Pinned by `TestRecovery_ADeadlineKillOnAnUnchangedTreeRetriesWithoutReaudit`, `TestRecovery_ASecondKillParksTheLaneWithACapacityCode`, `TestRecovery_AnotherFailureAfterACapacityKillKeepsItsRoute` and `TestRecovery_ACapacityKillAfterAnotherRecoveryRetriesAgain`.
+  - `cycleRun.carryAuditedChangeOverMovedMain` runs before `recoverFromShipError`. For `AUDIT_BINDING_HEAD_MOVED`, `commitPendingAuditedChange` commits the pending change as an `Evolve-Carrier` commit on its base. `GIT_FLEET_REBASE_NEEDED` reads the same query. The error then becomes `GIT_FLEET_REBASE_NEEDED` with `shiperr.OriginalCodeKey`. `asFleetRebase` makes this change for this path and for `staleBaseAsRebase`.
+    - One query, `pendingAuditedChange`, reads the conditions. The cycle has its own worktree, and HEAD is the cycle base and the audited base. The audited tree differs from the base tree. Then the `treefence` tree of the worktree must be the audited tree.
+    - A lane that the audit judged unchanged is not pending. So a stray untracked file does not buy an audit round.
+  - `carrier_commit.go` holds the carrier contract: `carrierLabel` (`cycle-<n>/<run-id>`), the trailer key `Evolve-Carrier` and `commitCarrier`. The unwind, the debugger carrier, this path and the resume heal (`carrierAtHead`) all use it. Thus a writer and the reader cannot drift.
+  - The recovery can end with no route, for example when the budget is spent. Then `pendUnusedCarrier` pends the carrier at HEAD on its parent.
+  - The fleet-rebase recovery then runs the ADR-0105 ladder: the unwind, the rebase, the pend and the identity carry. The identity carry runs the composed-tree gates on the merged tree and writes the `identical-rebase` record. Ship re-binds the audit to the new `main` through that record, so no audit runs and `AuditDispatches` does not change.
+  - A changed lane tree, a lane that is not pending on its audited base, or an in-place cycle keeps the old route to Audit. The reason goes to stderr.
+  - `ORCHESTRATOR_SHIP_RECOVERY_PATH` records the path for each code that names a moved `main`. `fields.path` is `rebind`, `reaudit`, `rebuild`, `debugger`, `end`, or the name of the next phase for any other route. `fields.original_code` is the code that ship raised, and `fields.reason` tells why a moved HEAD was audited again.
+  - The cycle-spend reader (`cyclespend.Read`) counts `AuditDispatches`, so a re-bind is not an audit round.
+  - Limit: a carry chains from the authored base only (ADR-0105 B3). After one carry, a second move of `main` returns to Audit.
+  - Pinned by `TestRunCycleFromPhase_AMovedHeadOverAnUnchangedLaneRebindsWithoutAnAuditRound`, `TestRunCycleFromPhase_AMovedHeadOverAChangedLaneStillGetsAnAuditRound` and the `TestCarryAuditedChangeOverMovedMain_*`, `TestCommitPendingAuditedChange_*`, `TestRecoverShipError_AnExhaustedBudgetPendsTheCarrierBackOnItsBase` and `TestPendUnusedCarrier_*` tests.
+- **Carryover seam** (`carryover_lifecycle.go`, [03-carryover-lifecycle.md](../decomposition/03-carryover-lifecycle.md)). An `Orchestrator` built as a literal gets its lifecycle lazily. `wiredCarryover` reads the Signal Center live, because tests apply `WithSignalCenter` after construction. The exported package-level facades run on a Null-Object lifecycle for tests and ACS predicates and carry `Deprecated:` notes naming the wired path.
+- **Console lease** (`console_lease.go`, [ADR-0080](../adr/0080-runtime-console-plane-separation.md) S4). It is an exact-path, expiring operator waiver for the tree-diff guard. It is read from the git common dir and adopted once at cycle start; the cycle log records its digest.
+- **Continuation-on-fail** ([ADR-0076](../adr/0076-convergence-architecture.md) C). At the preserve decision, the dirty worktree of a FAILed cycle gets a snapshot commit on its cycle branch. The workspace also gets a manifest. Both happen only when the carry-forward screen reads the snapshot Clean against main.
+  - **Binding.** The manifest is also registered under the todo ids of the lane pin, the host record first. So a wave-planner lane with no inbox claim still leaves a binding. Adoption resolves claims first and lane scope second.
+  - **Adoption.** The adopting cycle provisions from the snapshot commit, so work comes through git history and never as dirty state. It keeps the original base as its review base, so the whole work gets a review. It serves the prior findings to Build. `advanceContinuationBase` then merges the pinned main tip while the merge is clean.
+  - **Retention (design A2).** `prepareAdoptedTree` moves two kinds of artifact of the ancestor to the dated `docs/private/research/archived-*/` archive. These are its unpublished explanation records and its predicate package (`go/acs/cycle<M>`, absent at the base).
+  - **Why.** Before 2026-09-30 the predicate package stayed in the tree, so the added-test self-check of the build floor ran the contract of the ancestor. Cycle 1764 failed on the allow-list fence of 1761, which counted each file that main gained after the base of 1761.
+  - **Failure.** An invalid continuation falls back to fresh provisioning, loudly. A declined binding is released at the decline site ([ADR-0085](../adr/0085-continuation-registry-release.md)).
+- **A retracting phase runs alone** ([ADR-0149](../adr/0149-a-test-writing-phase-that-states-fail-on-its-own-work-is-retracted-to-its-dispatch-tree.md) D6). `batchArchetype` gives a `retract_on_fail` phase no archetype, so `evaluateBatch` never runs it beside a read-only phase. The fence of that phase can restore a retracted test. Pinned by `TestEvaluateBatchAt_ARetractOnFailPhaseNeverRunsBesideAnotherPhase`.
+- **The repair directive of a continuation** ([failure-rate review §4.4](../../incidents/2026-08-17-failure-rate-review-1481-1503.md)). After the archive, `continuationRepairFirst` asks `continuation.RepairFirst` for the reds of the prior try that are still in the tree. The directive goes under `CtxKeyContinuationRepairFirst`, and Build renders it first. An unreadable verdict is a WARN, and the descriptive findings still go to Build. Pinned by `TestRunCycle_AContinuationWithAnInheritedRedLeadsWithTheRepairDirective` and `TestRunCycle_AContinuationWithoutARedCarriesNoRepairDirective`.
+- **Two signals for the optimistic admission record** ([ADR-0143](../adr/0143-admission-holds-only-shared-edits-and-the-ship-gate-owns-api-drift.md) W1b). `ORCHESTRATOR_COMPOSED_GATE_DECLINED` carries `fields.gates`, the failed composed-tree gates. A fleet rebase conflict in `recoverFromShipError` publishes `ORCHESTRATOR_FLEET_REBASE_CONFLICT` (a `ship.warning` with `fields.paths`). It is not a landing-conflict ship error, so the oversight does not count the conflict twice. Pinned by `TestRecoverFromShipError_AFleetRebaseConflictPublishesItsPaths` and the decline tests.
+- **`ChangedWorktreePaths`** is the exported projection of the host reviewer's changed-path derivation, so `evolve phase verify build` cannot drift from it ([ADR-0077](../adr/0077-docs-floor-for-architecture-changes.md)).
+- **`WorktreeEvolveInvocation`** gives the one invocation that runs a worktree's own `evolve` from its source: `go run ./cmd/evolve <args>` in `<worktree>/go`, with `EVOLVE_WORKTREE_ROOT=<worktree>` after the inherited environment. `regenerateDerivedArtifact` and the audit skills-drift gate use it, so a lane's generator change is regenerated and graded by the lane's own code. Pinned by `TestWorktreeEvolveInvocation_RunsTheWorktreesOwnEvolveFromItsSource`.
+- **`ChangedWorktreePathsSinceBase`** lists the paths changed since the cycle base, committed work included, plus untracked files. Without a base it diffs HEAD. The build-floor reviewer (`changedFloorPaths`) and the audit skills-drift gate use it. Pinned by `TestChangedWorktreePathsSinceBase_SeesCommittedWorkFromTheBase`.
+- **The debugger's signal-branch gate is keyed on `successorStrategy`, not the phase name** (ADR-0058). The debugger is a control phase with no registry home, so `builtinControlSpec` supplies its default `branching_strategy: signal`, overlaid by `specFor` with registry precedence. A registry `debugger` entry overriding to `verdict` branching skips the entire signal branch, so no successor is scheduled for any decision signal, including `BLOCK`.
+- **`successorStrategy` gates the retro history branch like the debugger's signal branch: config-driven, never name-keyed.**
+  - `recordAndBranch` and resume take the history branch only when `branching_strategy` resolves to `history`.
+  - Unset catalogs or omitted fields keep the default (retro to history; other phases to verdict).
+  - Overriding to verdict branching skips the branch on both live and resume (`RetroDecision` stays empty, no successor scheduled).
+  - Pinned by `TestSuccessorStrategy`, `TestRecordAndBranch_RetroGateIsStrategyKeyed`, `TestRecordAndBranch_RetroDegradesToHistoryWhenUnconfigured`, `TestResume_RetroDegradesToHistoryWhenUnconfigured` and `TestResume_RetroGateIsStrategyKeyed`.
+- **Persisted shapes are additive-only** (`bytestability_test.go`). Legacy JSON keys for `State`, `LedgerEntry` and `CycleState` stay unchanged; new fields use `omitempty` so old files keep their bytes.
+- **`RealInboxForTest`** holds the real inboxmover functions. `continuation_adopt_inbox_test.go` (package `core_test`) injects them from `init`, because an in-package inboxmover import is a cycle while `core_test → inboxmover → adapters/ledger → core` is not.
+- **Contract-block CLI escalation** (`contract_escalation.go`).
+  - Re-dispatching one CLI after a contract block can burn corrections and demote the gate to advisory.
+  - Escalation retries the re-dispatch on another CLI family by promoting the target through `llmroute.ApplySoftOverlay`.
+  - The overlay reverts when the ladder ends and never edits the profile on disk.
+  - It triggers at the second consecutive block (`ReviewResult.Blocks`) or second identical remediation rejection (`ReviewResult.Remediation`).
+  - Zero-block rejections without remediation never escalate.
+- **Escalation picks from the router's decision** (2026-10-06, L1b of the CLI routing table, [ADR-0119](../adr/0119-one-routing-table-one-resolver.md)). `routingDecision` resolves the agent and the phase through the CLI router of the composition root (`WithCLIRouter`). `CLIRouterWired` reports that router, and `TestOrchestrator_CLIRouterWiredReportsTheInjectedRouter` pins it. Thus `contractDispatchCLI` and `contractEscalationTarget` read the chain that the runner walks, with the probe, the bench and the universal tail. The first candidate of another family that `Decision.Allows` accepts wins.
+- **Escalation compares no drivers in core** (I-17, X19a). `llmroute.EscalationTarget` does the family comparison, and core passes the result on as an opaque `llmroute.Binding`. The universal claude fallback goes only into a legacy decision, so a declared table is never left.
+- **Escalation without a router.** A one-profile legacy router over the profile of the phase (`cliroute.SingleProfile`) keeps the old behavior. A routing refusal is a stderr line and no escalation, never a crash. `TestContractEscalation_PicksFromTheTable` and `TestContractEscalation_NeverLeavesTheAllowedSet` pin the behavior. Before L1b, escalation called `llmroute.Resolve` and checked each candidate with `policy.ValidatePin`.
+- **Only an identical contract block escalates.**
+  - Two blocks match when their `deliverable.Violation.Code` sets intersect (subset, superset or equal).
+  - Whole-string compares miss partially repaired defect sets where an incapable CLI repeats the same defect class.
+  - When a block yields no codes, identity falls back to `normalizeReasonForFingerprint`; zero prior blocks match so cross-ladder aborts still escalate.
+- **A phase whose whole dispatch chain is one CLI family gets a structured re-prompt instead of nothing.** `composeContractSalvageRetry` re-dispatches the same CLI, in the same round, with the same budget. Only the directive changes. It holds the output of the contract validator verbatim under its own heading. The retry adds no dispatch and no correction, and it does not change `Driver`. It is disjoint from escalation, so one block never spends its budget twice.
+- **`contractArtifactDetermined` is an allowlist, fail-closed classifier**, not a denylist. An unseen violation code returns false (skip hash short-circuit). It has no production caller yet, prepared for a future hash-equality short-circuit without building scope creep alongside it.
+- **A contract-gate demotion stages an autofile intent through `dispositionrouter` rather than writing `.evolve/inbox` directly.**
+  - Mid-flight inbox writes race `inboxmover.Claim` renames across fleet lanes; `recurrence.ApplyBoundary` is the only sanctioned inbox writer.
+  - `ContractGateDemotion{Phase, CLI, Cycle, Blocks, Weight, Reason}.Intent()` builds the `contract-gate-demoted-<phase>` intent with `priority_class: correctness` ([ADR-0121](../adr/0121-inbox-priority-is-a-computed-rank.md)).
+  - Exported so `cmd/evolve`'s `TestInboxWriters_EveryAutofiledItemCarriesAKnownClass` stages the real intent through `recurrence.ApplyBoundary`.
+  - Its `Pattern` (`contract gate demoted enforce->advisory on phase <phase> (cli=<cli>)`) is both recurrence identity and title stem (`TestContractGateDemotion_IntentIsACorrectnessClassedConsoleAutofile`).
+- **Raw tool output is kept only on fail** (`pruneToolOutputOnPass`, `tool_output_retention.go`, called by `completeCycle` after the dossier). At the seal of a PASS cycle it deletes the files that `gcpolicy.ToolOutputFiles` names (`ship-repocontract-scan.log`, `integration-tier.log`) from the run dir. Any other verdict keeps them for forensics. A delete failure is a WARN, and the cycle stays sealed.
+- **The closeout writes the shadow retrospectives** (`writeShadowRetrospectives`, `retrospective_shadow.go`, called by `completeCycle` after the dossier). It passes the project root, the workspace, the cycle and the carryover todos of the state to `recoveryretro.WriteShadow`. At stage `shadow` that writes only into `<workspace>/retrospectives/`. An error is one WARN line, and the cycle stays sealed. Spec: [recovery-retrospective.md](../recovery-retrospective.md) §5. Pinned by `TestRunCycle_TheCloseoutWritesTheShadowRetrospectiveIntoTheWorkspace` and `TestWriteShadowRetrospectives_AFailureIsAWarnLineOnly`.
+  - `archivePollutedWorkspace` names its archive with `gcpolicy.PollutedArchiveName`, so gc discovery takes the archive as a dead run.
+  - Pinned by `TestCompleteCycle_APassSealDeletesTheRawToolOutputAndKeepsTheRest`, `TestCompleteCycle_ASealThatIsNotPassKeepsTheRawToolOutput` and `TestArchivePollutedWorkspace_MintsANameThatGCDiscoveryAccepts`. The plan is [logging-and-process-hygiene-2026-10.md](../../plans/logging-and-process-hygiene-2026-10.md).
+- **Chronicle digest seeding** (`seedChronicleDigest`, called once per cycle from `planCycle`, with `WithChronicleConfig` defaulting to `shadow`).
+  - `off` writes and injects nothing; `shadow` writes `recent-outcomes.md` from dossier history and failure state without injecting `Context["recent_outcomes"]`.
+  - `enforce` also injects the rendered bytes into each phase request for scout and triage. Digest failures WARN and proceed.
+- **Fleet scope resolution** (`planCycle`). The host value of the fleet scope in the env snapshot wins over `lane-scope.json`, because a cell can rewrite that file ([ADR-0160](../adr/0160-the-host-lineage-record-is-the-one-trust-root-for-what-a-cycle-may-do-to-the-queue.md)). The file is read only when no host value exists. An env-scoped run pins its own file before any phase runs. `fleet_scope_paths` then gives the live inbox record path of each scoped id beside the id list. Only PENDING ids resolve, so the list omits a consumed or non-inbox id and does not point at stale evidence.
+- **`finalizeCycle`'s floor stack** runs in order after `finalizeOutcome`:
+  - cross-artifact invariants (four advisory verifiers over cycle artifacts, recorded beside the coherence floor without affecting verdicts);
+  - verdict-coherence floor (negative verdict with green artifacts halts as a forged verdict unless `Verify` self-heals a clean-exit late write to PASS);
+  - lost-landing floor (PASS verdict on a cycle whose ship artifacts show contention without landing);
+  - silent-no-ship warning (phases ran, ship never landed, no audit-advisory block recorded, worktree changes discarded).
+- **Graduated remediation** (`maybeRemediate`, between `reviewAndGuard` and `recordAndBranch`).
+  - On a FAIL from a remediable deterministic gate with rounds left, the builder runs once with the gate report as directive.
+  - The same gate runs again and its fresh verdict replaces the original so downstream phases run unchanged.
+  - `workflow.remediation_rounds` caps rounds (default zero) and `workflow.remediable_phases` selects eligible phases; `remediationDenied` blocks judgment and control phases.
+  - `CycleResult.Remediations` records every round so remediated cycles stay visible; mechanical fixes avoid discarding sound cycles.
+- **Re-plan rejection telemetry** (`recordPlanRejectionsKind`, `decision_branch.go`).
+  - `ValidatePlan` runs on raw re-plans before the floor clamp so unknown phases still leave attributable records.
+  - Each plan kind (`plan` and `replan-<n>`) writes `advisor-rejections[-<kind>].json` without overwriting earlier records.
+  - Pinned by `TestReplan_UnknownPhase_RecordsRejection`, `TestReplan_KnownPhasesOnly_NoSpuriousRejection` and `TestReplan_MultipleReplans_AllRejectionsRecorded`.
+- **Post-phase leak classification has two guard-only exemptions plus the console lease** (`cyclerun_postreview.go`, `cycleRun.leakExemptions`). `filterRealLeaks` exempts specific legitimate main-tree writes so the guard stays armed for real escapes:
+  - `isLegitimateMainTreePath`: a phase's own `.evolve/` workspace writes and orchestrator gate state;
+  - a keyed path held by a live sibling lane or registered mint (`mainTreeOwnership.heldBySibling`); registry read errors disable the mint rule and quarantine through `activeVerifiedMints`.
+  - Scout has no exemption: workspace is its eval home, main-tree copies relocate, and unowned evals charge as leaks.
+  - Source files and both sides of leak-disguising renames classify as real leaks.
+  - Pinned by `TestGuardIgnoresScoutEvalMaterialization`, `TestGuardStillChargesAnEvalNoLiveSiblingHolds`, `TestRunCycle_SiblingEvalWrittenDuringTDDIsNeitherChargedNorClaimed`, `TestMainTreeOwnership_HeldBySiblingNeedsALiveHolder`, `TestIsActiveMintPhasePath`, `TestVerifiedActiveMints`, `TestGuardRecoversCatalogWritesSourcePhaseLeak` and `TestGuardStillAbortsNonSourcePhaseLeak`.
+- **`selectNext`'s spine-integrity re-check** (`cyclerun_select.go`).
+  - After dynamic routing picks `next`, an unsatisfied spine re-digests once before deciding fail-open or fail-closed.
+  - Aborts key on `cfg.SpineFloor` rather than `PhaseRecovery`, failing closed only on clean absence at `SpineFloor==enforce`.
+  - Degraded reads, digest errors, or lower stages fail open with a WARN and `SpineFailOpen`; operators waive anchors through `cfg.Mandatory`.
+- **The linear transition spine is a data table (`spineOrder`), walked by `spineNext`, instead of a per-phase switch in `Next`.** `spineOrder` is a config-independent trust anchor like the legality graph: config selects among legal edges (`on_pass`/`on_fail`), it cannot move the spine itself. `core.SpineFailOpen` is a re-export of the `cyclestate` leaf's own type, never a parallel struct, so core's records and the dossier's projection cannot drift apart. Pinned by `TestSpineNext_WalksCanonicalSpine`, `TestSpineNext_InjectedConfigSpine`, `TestSpineFailOpenAlias_IsTheCyclestateRecord` and the full byte-identity oracle `TestTransitionKernelOracle_Next`.
+- **`UnsatisfiedSpineAnchor` is the exact complement of `SpineSatisfiedUpTo` and names the FIRST unsatisfied predecessor anchor.**
+  - Fail-open telemetry points at the real cause instead of the last anchor or an invented missing anchor.
+  - `recordSpineFailOpen` appends one `SpineFailOpen{Phase, MissingArtifact, Reason}` per fail-open event onto `CycleResult.SpineFailOpens` without collapsing repeats.
+  - Pinned by `TestUnsatisfiedSpineAnchor_NamesTheMissingPredecessor`, `TestUnsatisfiedSpineAnchor_AgreesWithSpineSatisfiedUpTo`, `TestRecordSpineFailOpen_CarriesPhaseArtifactAndReason` and `TestRecordSpineFailOpen_UnrecordedCycleHasNoFailOpens`.
+- **A retro PASS is graded as the cycle's FAIL for floor and dossier purposes** (`decideAfterRetro`).
+  - Retro runs only after audit FAIL and is read-only outside its artifacts, so ship's tree stays identical to the rejected one.
+  - Substituting FAIL preserves genuine FAIL/WARN paths and stops clean retrospectives from looking coherent to the verdict-incoherence floor.
+  - See [the retry architecture review](../retry-architecture-review-2026-08-27.md).
+  - Pinned by `TestDecideAfterRetro_RetroPASSIsNotRecovery`, `TestDecideAfterRetro_RetroPASSStillFacesTheFloor`, `TestDecideAfterRetro_RetroPASSReachesTheSameLadderAsFAIL`, `TestDecideAfterRetro_RetroFAILPathUnchanged` and `TestDecideAfterRetroRouted_RetroPASSCannotDropTheFloorSignal`.
+- **`floorFailReason` is a forensic-only workspace artifact; the ADR-0072 coherence floor never reads it.**
+  - Workspaces are agent-writable, so only `CycleState.AuditFailReasons` and `ShipFailReasons` in orchestrator memory (`recordFloorVerdictFailure`) mark a FAIL as diagnosed.
+  - `persistFloorFailReasons` updates both carriers together and clears prior explanations when no error diagnostics remain; warning diagnostics clear both carriers.
+  - `resetFloorFailReason` runs on every floor-phase dispatch, deferring when another phase owns the shared audit-fail-reason file.
+  - Pinned by `TestDetectVerdictIncoherence_WorkspaceReasonFileAlone_StillHalts`, `TestDetectVerdictIncoherence_WarningOnlyDiags_StillHalts`, `TestRecordFloorVerdictFailure_PersistsAuditFailReason` and `TestPersistFloorFailReasons_ClobberAndReset`.
+- **`detectVerdictIncoherence` is the ADR-0072 deterministic floor for verdict incoherence.**
+  - A recorded FAIL or WARN whose on-disk audit and ACS artifacts are green halts as forged regardless of `strict_audit`.
+  - RED artifacts stay genuine task failures, and `CycleOutcomeSkippedUnknown` stays with the orchestrator's judgment layer.
+  - Diagnosed downgrades (`hasSubstantiveFailReasons` reading `AuditFailReasons` or `ShipFailReasons`) never halt.
+  - Clean-exit late writes reconcile to PASS only when the on-disk report passes the injected `ContractVerifier` `Verify` chain (`WithContractVerifier`).
+  - Malformed or nil-verifier reports stay unhealed and halt.
+  - Pinned by `TestDetectVerdictIncoherence_ForgedVerdict_Halts`, `TestDetectVerdictIncoherence_SilentNoShip_DefersToOrchestrator`, `TestDetectVerdictIncoherence_GenuineFail_NoHalt`, `TestDetectVerdictIncoherence_ReconcileUsesFullVerify`, `TestDetectVerdictIncoherence_PassVerdict_NoHalt`, `TestDetectVerdictIncoherence_DiagnosedGateFail_NoHalt`, `TestDetectVerdictIncoherence_ShipPhaseExplainedFail_NoHalt` and `TestDetectVerdictIncoherence_AuditPhaseBehaviorUnchangedByShipField`.
+- **`applyFailureDecisionFloor` is two independent gates, either of which halts.**
+  - Gate 1 is the deterministic failure-dossier candidate (`buildFailureDossier`); Gate 2 is the orchestrator's `failure-decision.json` judgment.
+  - Gate 2 drops a floor claim only when contradicted by both `buildFailureDossier` and `disposition.json` (`legit-rejection`) matching `failure-digest.json`; absent digests halt.
+  - `floorClaimRefutation` overrules prose `verdict-incoherence` claims when persisted substantive fail reasons exist.
+  - It also overrules floor claims when `staticGateReadingsForcedTheFail` holds without ship fail reasons (static `auditGateRemedies` over PASS/WARN narrative).
+  - Code-executing gates (go vet, acs-durable, integration tier, apicover-enforce, EGPS) never refute; overrules are logged.
+  - Pinned by `TestDecideAfterRetroFloor_RoutedRetryOverriddenToHalt`, `TestDecideAfterRetroFloor_Cycle1001DeterministicHalt`, `TestDecideAfterRetroFloor_Cycle1001JudgmentHalt`, `TestDecideAfterRetroFloor_FallbackByteIdentical`, `TestDecideAfterRetroFloor_Cycle1603DiagnosedDowngradeIsNotForgery`, `TestDecideAfterRetroFloor_ProseIncoherenceWithoutDiagnosedReasonsStillHalts`, `TestDecideAfterRetroFloor_DiagnosedShipReasonsAlsoContradictProse`, `TestDecideAfterRetroFloor_StaticGateDiagnosisRefutesProseInfraSystemic`, `TestDecideAfterRetroFloor_AGateThatExecutesCodeKeepsTheHalt`, `TestAuditGateFail_AnIntegrationTierRedKeepsItsRepairAndTheProseInfraSystemicHalt`, `TestDecideAfterRetroFloor_ProseInfraSystemicWithAnyNonGateReasonStillHalts`, `TestAuditGateFail_ProseInfraSystemicRetroDoesNotHaltAGateDiagnosedFail`, `TestDecideAfterRetro_RepairsWhenAgentFloorIsContradicted`, `TestDecideAfterRetro_HaltsWhenNoDispositionContradictsTheAgent`, `TestDecideAfterRetro_DeterministicFloorBeatsLegitRejection`, `TestDecideAfterRetro_RefusesRepairOnFabricatedFailureIdentity`, `TestDecideAfterRetro_RefusesRepairOnForeignCycleDisposition` and `TestDecideAfterRetro_RefusesRepairWhenIdentityIsUnverifiable`.
+- **The disposition cross-check reads a harness-held digest record (2026-10-21).** `AssembleFailureDigest` writes the digest to the workspace and to `.evolve/failure-digests/cycle-<N>.json` (`failureDigestRecordPath`, `writeFailureDigestRecord`). No profile grants that directory.
+  - For a workspace in the `.evolve/runs/cycle-<N>` layout, `crossCheckAgainstDigest` reads only that record. A retro that rewrites the copy in its workspace thus cannot make its disposition agree.
+  - A missing record is an unverified identity. This replaces the read of `failure-digest.json` that the bullet above names ([gate-input-inventory.md](../gate-input-inventory.md) D6).
+  - Pinned by `TestVerifyDisposition_ARetroThatRewritesTheWorkspaceDigestStillFails`, `TestVerifyDisposition_AMissingHarnessRecordIsUnverified`, `TestEnsureFailureDigest_WritesTheHarnessRecordOutsideTheWorkspace` and `TestAssembleFailureDigest_AnUnwritableHarnessRecordIsAnError`.
+- **The retro completion records the failure class (2026-10-27).** `finalizeRetroCompletion` calls `recordFailureClass` (`failure_class.go`) after `VerifyDisposition` passes. For the layers `pipeline-code`, `harness` and `infra`, it writes the class fields to the harness digest record and to the workspace digest. The fields are `class_fingerprint`, `class_layer`, `class_recurrence`, `class_recorded_at`, `class_route` and `class_route_reason`. The route comes from `dispositionrouter.Decide`. An error is a WARN on the orchestrator stderr; the disposition gate result does not change.
+  - A console route stages one autofile intent for the class (`stageClassEscalation`).
+  - A later `AssembleFailureDigest` of the same exact fingerprint keeps the class fields (`withRecordedClass`), so the abnormal-exit epilogue does not erase them.
+  - `loadResolvedFingerprintTimes` reads the ack ledger once for `LoadResolvedFingerprints` and for the class count.
+  - The design is in [failure-identity-lifecycle.md §4](../failure-identity-lifecycle.md#4-failure-class-fingerprint).
+  - Pinned by `TestFailureClass_TheFloorShortCircuitCyclesShareOneClassAndTheThirdRoutesToTheConsole` and `TestFinalizeRetroCompletion_AClassRecordErrorWarnsAndKeepsTheGate`.
+- **`decideAfterRetroRouted` layers the router above the deterministic floor and bookkeeping regrade.**
+  - `applyFailureDecisionFloor` and granted bookkeeping regrades run before `o.strategy.Decide`, so routed retries cannot override them.
+  - `extraEnv` comes from the deterministic adapter (`SetEnv` is kernel-owned), never from the routed decision.
+  - Illegal router-proposed transitions fall back to the deterministic branch, except failure inserts, which clamp to `tdd`.
+  - Pinned by `TestDecideAfterRetro_EmitsRoutingDecisionArtifact`, `TestDecideAfterRetroRouted_PassArmIsAFailureBranch`, `TestDecideAfterRetro_InsertClampedToLegalRetry` and `TestDecideAfterRetro_ArbitraryIllegalPhaseClampsToBaseline`.
+- **`recoveryTarget` resolves a control phase's recovery successor from its `RecoveryMap`** (`spec.Recovery.Targets[key]`). It falls back to a literal default when the key, spec or catalog is absent, gated by `CanTransition`. Pinned by `TestRecoveryTarget_ConfigDriven` and `TestRecoveryTarget_DegradesWithoutCatalog`.
+- **Every routing/plan decision artifact is hash-bound into the ledger the same way.**
+  - Each step marshals, writes, hashes and appends a `LedgerEntry` with `ArtifactPath` and `ArtifactSHA256`; failures WARN and continue.
+  - `recordPhasePlanKind` also binds `advisor-{prompt,response}-<kind>.txt` when present so mutated captures fail hash checks.
+  - `recordPlanRejectionsKind` keys `advisor-rejections[-<kind>].json` by plan kind so multiple plans do not clobber earlier records.
+  - `recordDebuggerDecision` binds `debug-decision.json` SHA; `recordRoutingDecision` appends `phase_skipped` rows for PSMAS-declined phases.
+  - For `RuleSkipWhenGatesPlan` or `RuleInsertWhenGatesPlan`, `emitRegistryGatedPhases` emits `ORCHESTRATOR_PLAN_PHASE_GATED` (WARN, kind `advisor.warning`) on both routing roots.
+  - Pinned by `TestRecordRoutingDecision_ARegistryGatedPlannedPhaseEmitsACodedSignal` and `TestRecordRoutingDecision_AClampThatRemovesNoPlannedPhaseEmitsNoGateSignal`.
+- **The advisor plans for the lane's item** (`advisor_lane_items.go`).
+  - `advisorPlanInput` sets `RouteInput.LaneItems` from `LaneScopeIDs` and each id's live inbox record (id, kind, acceptance, deliverable kind).
+  - `router.NormalizeDeliverableKind` drops unknown kind words; undeclared items inherit `.evolve/domain.json` through `resolveDeliverableKind`.
+  - Unreadable records stay in `Unresolved` with reasons so the prompt names them; runs without pins omit them.
+  - Pinned by `TestPlanCycle_TheAdvisorPlanPromptCarriesTheLanesScopedItem`, `TestPlanCycle_AnUnresolvableLaneItemIsNamedInThePlanPrompt`, `TestLaneItem_TheDeclaredKindIsNormalizedAndAnUnknownWordFallsToTheProjectDefault` and `TestResolveDeliverableKind_DeclaredBeatsTheDomainDefaultWhichBeatsCode`.
+- **`enforceNext`** (`routing_dispatch.go`) maps the router's proposed phase to `core.Phase`. It returns the proposal only when it differs from the static successor and passes `CanTransition` and `SpineSatisfiedUpTo`; else the static successor stands.
+- **`writeCycleDossier` takes one params struct, not positional arguments** (`cycleDossierParams`, mirroring `dossier.BuildOpts`).
+  - `Outcome` keeps the raw outcome that `dossierVerdict` maps; `Destination` selects committed, files-only (`--simulate`), or pending (`dossier.PendingDir` for fleet lanes).
+  - `WithDossierDestination` chooses committed or files-only; `cycleRun.dossierDestination` converts committed to pending under `EVOLVE_FLEET`.
+  - Pinned by `TestWriteCycleDossier_ParamsStructPreservesFixedInputBytes`, `TestWriteCycleDossier_ParamsAreKeyedAndOptional`, `TestWriteCycleDossier_CommitFalse_WritesFilesOnly`, `TestWithDossierDestination_IsTheRootsKnob`, `TestDossierDestination_AFleetLaneDefersOnlyACommit` and `TestWriteCycleDossier_APendingDossierTakesNoLockAndCommitsNothing`.
+- **The dossier closeout commit shares ship's own lock file.**
+  - `defaultGitMutationLock` locks `flock.ShipLockPath(projectRoot)` so dossier commits and sibling ship commits never race `.git/index`.
+  - `finalizeCycle` takes it after ship releases its own lease; lock errors WARN and proceed unserialized rather than dropping dossiers.
+  - Pinned by `TestWriteCycleDossier_AcquiresGitMutationLock`, `TestWriteCycleDossier_ConcurrentLanesEachAcquireAndRelease`, `TestWriteCycleDossier_LockError_FailsOpen`, `TestNewOrchestrator_WiresGitMutationLock`, `TestDefaultGitMutationLock_LocksShipIntegratorFile` and `TestWriteCycleDossier_ConcurrentRealRepo_BothLand`.
+- **A FAIL dossier carries the failure identity, not just a pointer to audit-report.md.**
+  - `writeCycleDossier` reads `failure-digest.json` and `audit-fail-reason.json`, folding fingerprint, `pre_class`, and up to 5 capped (~200 char) reasons.
+  - Missing failure artifacts leave `failure` absent without blocking, and PASS dossiers ignore stale failure artifacts.
+  - Pinned by `TestDossierFailure_FailCarriesIdentity`, `TestDossierFailure_ReasonsTruncatedAndCapped`, `TestDossierFailure_AbsentArtifactsDegrade` and `TestDossierFailure_PassKeepsShape`.
+- **The lost-landing floor reads only host and git witnesses** (`lost_landing_floor.go`, [ADR-0039 amendment 2026-10-20](../adr/0039-failure-floor-and-failure-signal-contract.md)). `finalizeCycle` passes `landingEvidence` (the workspace, the project root, the pre-cycle `HEAD`, the cycle, `CycleState.Shipped`, the verdict). A ship PASS that the host latched keeps the floor down; else `bindingWitnessesLanding` reads `ship-binding.json` and accepts it only when git confirms it. The cycle matches, the commit is a full object id, and its tree equals the claimed tree. It is an ancestor of the project `HEAD`, and it is not an ancestor of the pre-cycle `HEAD`. Pinned by `TestDetectLostLanding_PlantedShipBindingDoesNotClearTheFloor`, `TestDetectLostLanding_ShippedViaBuildExitIsNotFlagged`, `TestDetectLostLanding_SiblingCycleBindingDoesNotCreditThisCycle` and `TestFinalizeCycle_ShipLatchAndProjectRootReachTheFloor`.
+- **A resume takes the ship latch and the pre-cycle `HEAD` from the host resume witness, not from the state file** (`resume_witness.go`, [ADR-0039 D4](../adr/0039-failure-floor-and-failure-signal-contract.md)). The host writes `.evolve/resume-witness/cycle-<N>.json` when it sets the pre-cycle `HEAD` and when a ship PASS sets the latch. A phase agent cannot write that directory. `loadResumeBootstrap` calls `applyResumeWitness` with the host cycle. A missing witness, a corrupt one, or one that names another cycle or `run_id` clears both values.
+- **The resume witness also holds the ship error.** `recoverShipErrorRoute` records it in the witness, and the lost-landing floor reads it before the workspace `ship-error.json` ([ADR-0039 D5](../adr/0039-failure-floor-and-failure-signal-contract.md)). Pinned by `TestResumeWitness_AShipLatchPlantedInRunStateIsStillALostLanding`, `TestResumeWitness_APreCycleHeadMovedBackInRunStateDoesNotClearTheFloor`, `TestResumeWitness_AWitnessThatDoesNotNameThisRunIsNotTrusted`, `TestResumeWitness_TheHostRecordsTheWitnessWhereItSetsTheFields` `TestResumeWitness_AResumedShipPassRecordsTheLatch`, `TestResumeWitness_TheResumeTakesTheWitnessOfTheHostCycle`, `TestResumeWitness_AnOverwrittenShipErrorStillFlagsTheLostLanding` and `TestResumeWitness_ALatchAfterAShipErrorKeepsTheShipError`.
+- **A landing-lost or other system-level signal reaches the committed dossier verbatim**, under `system_failure` (`category` and `evidence`).
+  - Evidence is never truncated because the tail holds the operator's actionable instruction.
+  - Normal closeout (`completeCycle`) and `abnormalEpilogue` both thread it; landed siblings and plain PASSes omit it.
+  - Pinned by `TestDossierSystemFailure_LostLandingReachesTheCommittedDossier`, `TestDossierSystemFailure_LandedSiblingCarriesNone`, `TestDossierSystemFailure_OrdinaryPassStaysByteClean` and `TestDossierSystemFailure_AbnormalEpilogueThreadsTheSignal`.
+- **`skipped_phases` and `phases_run_verdict_not_adopted` are distinct dossier records and must never be conflated.**
+  - `skipped_phases` names phases that did not run (with skip cause); `phases_run_verdict_not_adopted` names ran non-floor phases whose verdicts were not adopted.
+  - Pinned by `TestDossier_RetroThatRanIsNotRecordedAsSkipped` and `TestDossier_AbnormalExitStillRecordsATrueSkip`.
+- **`SeedDispositionSkeleton` preseeds a continuation's inherited OPEN defects** (`disposition_seed.go`).
+  - At adoption it writes `defect-dispositions.json` with one OPEN entry per inherited id, sparing the auditor hand-enumeration.
+  - The per-id reconcile still rejects OPEN, so untouched entries block; seeding satisfies the secondary-artifact hold and never overwrites existing files.
+  - Unreadable ancestor ledgers, empty OPEN sets, and existing files are no-ops; `internal/core/defectledger` keeps `Read` Signal-Center-free.
+  - Pinned by `TestSeedDispositionSkeleton_OpenIdsOnly`, `TestSeedDispositionSkeleton_NeverClobbersAndNoOpCases`, `TestApicoverNamed_SeedDispositionSkeleton` and `TestSeedDispositionSkeleton_DecodesThroughTheLeaf_AndReadsAreSignalFree`.
+- **`VerifyDisposition` makes retro's `disposition.json` a fail-HARD required deliverable** (`disposition_gate.go`).
+  - Absent or malformed files, bad enums, fingerprint mismatches against `failure-digest.json` (`crossCheckAgainstDigest`), and empty pointers with `worktree_has_value=true` return errors.
+  - `finalizeRetroCompletion` wires the gate into `recordFailureLearning`, after the S1 digest assembler runs pre-retro.
+  - Pinned by `TestDispositionGate_RetroFailsLoudWithoutValidDisposition`, `TestDispositionGate_CrossChecksFingerprintAgainstDigest`, `TestDispositionGate_RejectsInvalidEnums`, `TestDispositionGate_SalvagePointerRequiredWhenValue`, `TestDispositionGate_WiredIntoRetroCompletion` and `TestFinalizeRetroCompletion_SeamContract`.
+- **The disposition schema example is single-sourced between the retro persona and Go.** `dispositionSchemaExample` matches `agents/evolve-retrospective.md` verbatim and must pass `VerifyDisposition`. Pinned by `TestDispositionExample_PersonaAndGoAgreeAsJSON` and `TestDispositionExample_PassesProductionGate`.
+- **`dispatchSignals` is core's one digester feeding dispatch-time selectors** (`dispatch_signals.go`, [ADR-0099](../adr/0099-deliverable-kinds.md)).
+  - Skill-overlay `when` rules and the deliverable-kind floor read the same digest (triage over scout).
+  - Before any declaration, only kind-declaring dispatches on clean digests read `.evolve/domain.json`; other cases keep `code` through `resolveDeliverableKind`.
+- **The document deliverable's build-floor check (`solution_floor.go`, ADR-0099 slice 2) judges `<root>/<slug>/` through `internal/solutioncheck`.**
+  - `SolutionViolations` reads kind and slugs from triage reports and triage decisions, using the worktree when present, else project root.
+  - Empty bindings fail loudly; `DocumentCycle` and `BoundTaskIDs` are shared by floor, audit gate, task contract, and ship.
+  - Document Task Contracts omit the Go predicate inventory and render `tddContractLine` from `router.TddPinned`.
+  - Pinned by `TestSeedTaskContract_DocumentCycleStatesTddFromTheRegistryRule`, `TestSeedTaskContract_ARegistryThatPinsTddForDocumentsSaysSo`, `TestSolutionFloorChecks`, `TestDocumentCycle`, `TestSolutionViolations`, `TestSolutionViolations_EmptyBindingIsLoud`, `TestChainBuildFloorChecks`, `TestSeedTaskContract_DocumentCycle` and `TestBoundTaskIDs`.
+- **`seedDispatchContext` is the one place live and resume dispatch enrich phase context from cycle records.**
+  - It runs `seedTaskContract`, `seedDomainDefault` (kind-declaring phases only; malformed `domain.json` fails loud), and `seedDeliverableRoot`.
+  - Pinned by `TestSeedDomainDefault`, `TestSeedDomainDefault_MalformedIsLoudNotSilent` and `TestSeedDeliverableRoot`.
+- **The Task Contract (`task_contract.go`, ADR-0098 R4) projects acceptance criteria and ACS predicates into tdd, build, and audit prompts.**
+  - `taskContractPhase` limits it to tdd, build, and audit; `ContractTaskIDs` delegates to `internal/committedset` (lane pin, else triage `top_n` minus deferrals).
+  - `taskItemRefs` uses `fleet_scope_paths` only to place committed members and renders unresolved records loudly.
+  - `composeTaskContract` copies verbatim acceptance, marks sanitized previews, and runs `go test -list -tags acs` under `acssuite.DefaultTimeout` for build and audit.
+  - Present-but-empty lane pins (`{"todo_ids":[]}`) fall back to the triage decision (`LaneScopeIDs`).
+  - Pinned by `TestComposeTaskContract_VerbatimAcceptanceAndLoudGaps`, `TestComposeTaskContract_SanitizedCriteriaAreNotClaimedVerbatim`, `TestTaskItemRefs_PathsThenScopeThenTriage`, `TestTaskItemRefs_DeferredScopeIsNotMandatory`, `TestTaskItemRefs_ContractTaskIDsParity`, `TestTaskItemRefs_ScopePathsResolvePathsNeverMembership`, `TestListACSPredicates_InventoriesTheCyclePackage`, `TestListACSPredicates_FailureBranchesAreLoud`, `TestDispatch_TaskContractReachesTDDBuildAndAudit`, `TestResume_TaskContractSeededOnTheResumeSurface`, `TestTaskContract_MultiSlugProjectionParity`, `TestDispatch_TaskContractMultiSlugLiveAndResume`, `TestContractTaskIDs`, `TestContractTaskIDs_WhitespacePaddedIDsAreNotPhantomMembers`, `TestLaneScopeIDs_ExplicitEmptyPinIsNoPin` and `TestSeedTaskContract_RendersIdenticallyForPinDecisionAndDeferral`.
+  - Since 2026-10-21 the contract marks each criterion that triage defers in `## deferred_acceptance` as `(deferred by triage: <reason>)`. Its preamble says that the eval never narrows the acceptance (ADR-0098 N2). Pinned by `TestSeedTaskContract_TheTriageReportsAcceptanceDeferralReachesTheContract`.
+  - `ContractCriteria` counts the filed criteria of the committed items for the `acceptance-rows` gate (N3).
+  - `resolvedDeferrals` keeps only the cards that name a filed criterion. It refuses a set that defers every criterion of an item (`TestResolvedDeferrals_OnlyARealPartOfTheAcceptanceIsDeferred`).
+  - `closeoutCarryover` carries a deferred criterion only for a shipped cycle (N4, `TestFinalizeCycle_AFailedCycleCarriesNoDeferredCriterion`). `itemPathFor` finds the consumed item of a shipped cycle, so the todo keeps the words of the criterion.
+- **The sentinel-error taxonomy is closed, and "infra teardown" is a narrow union.**
+  - `IsInfraTeardownError` matches only `ErrArtifactTimeout` (exit 81) and `ErrTransientBridgeFailure` (exit 80/85/86/124 or caller-cancelled -1).
+  - Launch/safety errors, `ErrAllFamiliesExhausted`, and `ErrAgentDocMissing` stay outside teardown reconcile; `IsOptionalSkippableError` adds `ErrAgentDocMissing` for `optionalInfraSkip`.
+  - `isArtifactTimeout` stays timeout-only for failure diagnostics; pinned by `TestSentinels_ErrorsIs`, `TestSentinels_MessagesArePresent` and `TestIsInfraTeardownError`.
+- **The post-build checking phases run concurrently as one batch, then merge serially.**
+  - `evaluateBatch` finds contiguous `evaluate` phases after build and before audit (skipping pre-build phases and batches under 2).
+  - `dispatchEvaluateBatch` builds `PhaseRequest` serially, runs runners concurrently (`cfg.ParallelEvaluateConcurrency`), then merges outcomes serially.
+  - Batch verdicts are weakest-link (`mergeVerdict`); hard dispatch errors record all outcomes before aborting.
+  - `dispatchRunnerWithRetry` uses `evaluateBatchRetryOpts` (no ship recovery or backfill); `evaluateBatchAt` enters only at the first member.
+  - Batched phases skip the correction ladder and tree-diff leak guard (read-only v1 gap, dormant `StageOff` default).
+  - Pinned by `TestMergeVerdict`, `TestDispatchEvaluateBatch_Concurrent`, `TestDispatchEvaluateBatch_WeakestLink` and `TestDispatchEvaluateBatch_CrashSafety`.
+- **`optionalInfraSkip` and `postShipObserverSkip` fail closed on every edge, and the mandatory guard wins.**
+  - Catalog-optional phases in `cfg.Mandatory`, in the ship floor, missing from catalog, or failing non-infra never skip.
+  - `postShipObserverSkip` also requires `shipped=true`, excludes ship, and matches only `RoleControl` optional phases.
+  - Pinned by `TestOptionalInfraSkip_WrappedArtifactTimeoutError_StillMatches`, `TestOptionalInfraSkip_NonInfraError_NeverMatches`, `TestOptionalInfraSkip_MandatoryOverridesOptionalFlag`, `TestOptionalInfraSkip_OnFloorPhase_NeverMatches`, `TestOptionalInfraSkip_UnknownPhaseNotInCatalog_NeverMatches`, `TestPostShipObserverSkip_NotYetShipped_NeverMatchesRegardlessOfPhase`, `TestPostShipObserverSkip_ShipItself_NeverMatchesEvenIfShipped`, `TestPostShipObserverSkip_WrongRole_NeverMatches` and `TestPostShipObserverSkip_MandatoryOverridesEvenWhenShippedAndControl`.
+- **A tdd predicate that reads a protected path stops the cycle as a FAIL with a route code.** The `PhaseTDD` branch of `selectNext` calls `routeProtectedPredicates`. The scan is in `internal/acspathscan`, and `WithProtectedSurface` injects the membership function. The termination is `tdd-protected-predicate-route`, the verdict is FAIL, and the item routes at the closeout. The design is in [the cycleoutcome note](internal-cycleoutcome.md#protected-predicate-route-tdd).
+- **Triage's empty-commitment gate separates legitimate no-work from claim failures at consumption.**
+  - An explicit empty `top_n` is planned no-work only when the inbox holds no claimable work (`WithLaneMenu`, `LaneMenuWired`); console-routed items are withheld.
+  - Cycle claims in `processing/cycle-N/` are never menu-filtered so uncommitted claims fail (`TestHasClaimableInboxWork_AClaimIsWorkTheCycleTookWhateverTheMenuSays`, `TestUnansweredClaimableWork_TheLanePathAsksTheMenuForPendingItemsButNeverForClaims`).
+  - `admittedIDs` fails closed on unreadable files on the sequential path, and on the lane path when a scoped id is unanswered.
+  - Notices on readable items (`TestHasClaimableInboxWork_ANoticeAboutAReadableItemIsNotUnreadWork`, `TestUnansweredClaimableWork_ANoticeIsNotUnreadWorkOnTheLanePath`, `TestRunCycle_EmptyTriageOverWithheldWorkIsPlannedNoWorkWhenAnItemWasTrimmed`) are not unread work.
+  - Lanes judge only their own scope (`committedset.Dispositions`); `o.triageTermination` runs in `selectNext` for fresh and resumed paths.
+  - Pinned by `TestRunCycle_EmptyTriageOverWorkTheLaneMenuWithholdsIsPlannedNoWork`, `TestHasClaimableInboxWork_AsksTheLaneMenu`, `TestRunCycle_EmptyTriageClaimableWorkStopsBeforeImplementation`, `TestRunCycleFromPhase_ResumedEmptyTriageWithClaimableInboxStopsBeforeImplementation`, `TestRunCycle_EmptyInboxIsPlannedNoWork`, `TestRunCycle_CommittedWorkWithClaimableInboxStillDispatchesImplementation`, `TestRunCycle_EmptyTriageCommitmentIsPlannedNoWork`, `TestRunCycleFromPhase_ResumedFailedTriageWithEmptyDecisionIsPlannedNoWork`, `TestSkippedUnknownWarningExcludesPlannedNoWork` and `TestIsTriageNoWorkResult`.
+- **The empty-triage-commitment termination adds to `CanTerminateEarly` without redefining it.**
+  - `CanTerminateEarly(from, shipPlanned)` stays false when `shipPlanned` holds; `enforceNext` checks empty commitments separately and rejects absent `triage-decision.json`.
+  - Pinned by `TestSelectNext_StaticRoutingHonorsTriageTermination`, `TestEnforceNext_EmptyTriageCommitmentIsALegalTermination`, `TestCanTerminateEarly_ShipPlannedInvariantIntact` and `TestResumeCursorTriageTerminationOverridesScheduledSuccessor`.
+- **`CanTerminateEarly` is config-driven while `shipPlanned` stays a Go invariant** (ADR-0060).
+  - Catalog `early_exit` overrides the literal set (`scout`, `triage`), degrading cleanly when absent; `CanTransition` keeps early-exit edges structurally legal.
+  - Pinned by `TestCanTerminateEarly_ConfigOverridesLiteral`, `TestCanTerminateEarly_ConfigDriven`, `TestCanTerminateEarly_DegradesToLiteral`, `TestCanTerminateEarly`, `TestEarlyExitEdgesAreStructurallyLegal` and `TestEarlyExit_NeverShipsWithoutFloor`.
+- **The cycle-start operator-directives hook is called once per cycle.** An injected provider stamps its version into the ledger and threads `OperatorDirectives` to phases; empty sets leave dispatch unchanged (`TestOrchestrator_WithDirectivesProvider_SnapshotStampThread`, `TestOrchestrator_WithDirectivesProvider_EmptySetNoStamp`).
+- **A repeat failure pattern never emits a bare `proceed`.** `escalateRetroReason` upgrades `proceed:` to `adapt:` once recurrence reaches 2+, exempting generic reset/loop-fatal patterns (`TestDecideAfterRetro_NthOccurrenceForcesAdapt`, `TestC662_EscalateRetroReasonIgnoresGenericPatterns`).
+- **One classification of a walled dispatch** (`quota_exhaustion.go`, [ADR-0106](../adr/0106-logic-first-delivery.md) Q1).
+  - `isQuotaWall` reads exit 85 after a runner exhausts its family chain (`bridgechain.WallKeeper`).
+  - Correction, remediation, and resumed review paths all pause through `pauseForQuota` with `DEFERRED`, `all_families_exhausted`, and `quota.paused`.
+  - Pinned by `TestRunCycle_AllFamilies85_CheckpointsAndDefers`, `TestRunCycle_WalledRemediationRerun_DefersLikeAFirstDispatch`, `TestRunCycleFromPhase_WalledResumedCorrection_Defers`, `TestRunCycleFromPhase_AWalledResumedDispatchNamesItsWalk` and `TestErrAllFamiliesExhausted_ClaimsOnlyThatTheDispatchEndedAtAWall`.
+- **The quota-wall rule** (`isQuotaWall`, `ErrAllFamiliesExhausted`, since 2026-10-09). One dispatch is walled when the runner returns exit 85. The runner walks its whole chain inside one `Run`, so one sample is enough. `allFamiliesQuotaExhausted` keeps its two-sample rule until its tests model the tiered chain. The runner returns 85 only when the walk has an exit 85, and each other started rung is proven exhausted or neutral ([internal-phases-runner](internal-phases-runner.md)). Thus a lost pane or a stall with `healthy` or `unknown` usage is never a quota pause (cycle 1853, [incident](../../incidents/cycle-1853-secondary-defects.md)).
+- **The pause carries its wall.** `core.WalkError` holds a `Wall`, one `FamilyEnd` row for each family that the walk met (CLI, pattern, reset time, evidence). `pauseForQuota` copies `Wall.Ends` to `CycleState.QuotaWall` and to `CycleResult.QuotaWall` before the checkpoint hook runs. The checkpoint reads the reset evidence of those rows only. A resumed pause merges the walls of all tries, so a login at the first try stays on the wall (`TestRetryPhaseRunner_AResumedPauseCarriesTheMergedWall`). Pinned also by `TestRunCycle_AWalledPauseHandsTheWalkedCLIsToTheCheckpoint` and `TestRunCycle_ALedgerFaultDoesNotLoseTheQuotaPause`.
+- **The router quota wall stays in memory (`router_observer.go`, 2026-11-11).** When the router plan ends at a usage-limit wall, `planCycle` keeps the wall of the plan error in `cyclePlan.routerWall`. `pauseAtRouterWall` pauses the cycle from it before the first phase.
+  - Before 2026-11-11 the wall went through the file `router-quota-wall.json` inside one process, and each file error was dropped. A failed save then skipped the pause. No file is left to fail.
+  - A failed bench of a quota family joins the pause error, so the cycle still pauses as DEFERRED. A family that is only logged out is not benched as a quota wall.
+  - Pinned by `TestRunCycle_ARouterPlanEndingAtAQuotaWallPausesTheCycle` and `TestRunCycle_ABenchThatFailsAtTheRouterWallStillPausesAndNamesTheFamily`.
+- **A login is not a quota pause.** `pauseForQuota` emits `quota.paused` only when `Wall.CountsAsQuotaPause` is true: the wall has a quota row, or no row has a recorded cause (a bare exit 85). A wall with only login rows, or only rows of another cause, emits no `quota.paused`, so `wave.Cycle.QuotaPauses` does not rise. The login signal `login.required` and the wave event `login-required` report such a wall. Pinned by `TestPauseForQuota_AWallWithNoQuotaRowFiresNoQuotaPaused`.
+- **The abnormal epilogue** (`abnormalEpilogue`).
+  - RunCycle defers it. It acts only when the cycle did not reach the normal closeout.
+  - A quota pause has its own checkpoint, so it does nothing for it.
+  - A cancelled cycle context (a lane lease deadline or an operator stop) keeps its phase for resume. Since 2026-10-27 the epilogue then runs only the deadline stamp (`deadlineStamp`). The salvage snapshot and the continuation stamp run on `context.WithoutCancel` with their own budget, `defaultDeadlineStampBudget` (5 s). The budget is half of `LaneLaunchWaitDelay` (10 s), the `WaitDelay` of the lane launch (`execCycleLaunch`), so the stamp cannot hold the lane past its SIGKILL. A log line `deadline stamp after the cycle context ended (<cause>)` records each try.
+  - Why: before 2026-10-27 the epilogue returned on a cancelled context. The deadline stops of cycles 2008, 2010, 2013, 2015 and 2034 thus left no snapshot and lost 326.8 LLM minutes of work. Pinned by `TestAbnormalEpilogue_LaneDeadlineCancelStillSnapshotsAndStamps` and `TestAbnormalEpilogue_DeadlineStampStopsAtItsOwnBudget`.
+  - It is best effort and loud, and each step tolerates a failure of the others.
+  - The steps are the failure digest, the `closeout` skip, the FAIL seal (ADR-0101), the dossier, the continuation manifest (ADR-0076) and the `aborted` state.
+  - The seal reason is the template plus `epilogueCauseSuffix(cause)`. It is `cause=` for a task error and `teardown=` for an infra teardown (ADR-0072), with the tail of `causeHead`.
+  - Since 2026-10-09 a teardown with an artifact-timeout cause names that cause first (`teardown=pane_lost: …`). Thus a lost pane never shares a fingerprint with a `review_pause` timeout.
+  - Pinned by `TestEpilogueCauseSuffix_APaneLossNeverMergesWithAReviewPauseTimeout` and `TestAbnormalEpilogue_ADossierOrStateWriteFaultStillLeavesTheDigestAndTheAbortedPhase`.
+
+- **`emitPhaseBindings`** (`phase_bindings.go`) writes per-agent provenance ledger rows required for ship verification on both `RunCycle` and `RunCycleFromPhase`, avoiding `AUDIT_BINDING_HEAD_MOVED`.
+- **The fork point** (`forkPoint`, `git merge-base HEAD main`) stays put as a lane's base when main moves after a rebase (`TestRouteRebasedExplanation_BindsTheForkPointWhenMainMovesOn`).
+- **`normalizeScoutGoalHash` reconciles a scout↔triage lane-identity mismatch by machine-stamping the pin's goal hash into the scout report.** A transcription flip in the echoed goal hash can repeat on retry. The pin stays authoritative; stamps fire only on 64-hex hashes, failing open with WARN (`TestNormalizeScoutGoalHash_StampsMismatchToPin`, `TestNormalizeScoutGoalHash_NonCanonicalEchoRefused`, `TestNormalizeScoutGoalHash_FailOpen`, `TestNormalizeScoutGoalHash_WriteFailureIsLoudNoOp`).
+- **Fleet mode skips the whole-cycle global project lock** (`EVOLVE_FLEET=1`). Each fleet cycle has its own process, worktree and workspace. Each shared resource has its own flock (`state.json`, the ledger chain, `.evolve/ship.lock`), so the coarse lock only makes fleet cycles refuse each other. `newCycleRun` and `RunCycleFromPhase` both call `acquireCycleLock`, so a resumed cycle uses the same rule, and the sequential loop (no `EVOLVE_FLEET`) keeps the lock. Before that, a resumed fleet lane took the lock, and the next resumed lane refused (wave 150, cycle 2107). Pinned by `TestRunCycle_FleetMode_SkipsGlobalLock`, `TestRunCycle_Default_AcquiresGlobalLock`, `TestRunCycleFromPhase_AFleetLaneResumesWhileAnotherLaneHoldsTheProjectLock` and `TestRunCycleFromPhase_OutsideAFleetTheResumeTakesTheProjectLock`.
+- **The integrity floor activates the advisor's plan, not just Enforce mode** (ADR-0024 §1).
+  - At `Stage>=Advisory`, the orchestrator builds a whole-cycle plan, clamps it (`ClampPlanToFloor`), and keeps build and audit mandatory.
+  - Planner errors degrade to the configurable spine; under hybrid cadence (ADR-0024 §2), the per-transition Proposer runs only at branch transitions.
+  - `Stage:Off` ignores scripted plans and runs the legacy spine (`TestFloorActivationCycle` in `floor_activation_scenarios_test.go`).
+- **The infra-teardown union predicate is enforced single-sourced by an AST uniqueness scan.**
+  - `IsInfraTeardownError` is the one allowed place for the timeout-or-transient union; `findInfraTeardownUnionSpellings` checks `internal/core`, `internal/bridge`, and `internal/phases/runner`.
+  - Timeout-only sites (`adviseOnUnclassifiedFailure`, `isArtifactTimeout`, `wiredFailureDiag`, `DeliveryFailureCause`) must reference `ErrArtifactTimeout` alone, never transient errors or the union.
+  - `optionalInfraSkip` must match `IsOptionalSkippableError` for every error shape.
+  - Pinned by `TestInfraTeardownUnion_SpelledExactlyOnce`, `TestInfraTeardownUnion_ScanCoversConsumerPackages`, `TestInfraTeardownUnion_DetectsPlantedDuplicateOutsideCore`, `TestOptionalInfraSkip_GateAgreesWithIsOptionalSkippableError`, `TestIsTransientBridgeError_StaysTransientOnly`, `TestWritePhaseFailureDiag_TimeoutOnlyNotWidened` and `TestTimeoutOnlySites_NotWidenedToUnion`.
+- **The correction ladder's re-dispatch is a typed interaction, recorded to a per-phase ledger and per-cycle rollup** (ADR-0045 I1).
+  - Each re-dispatch appends an `interaction.Outcome` (`correction_redispatch`) to `<workspace>/<phase>-interactions.ndjson`, resolved as `accepted` or `rejected_again`.
+  - `RunCycle`'s deferred persistence flushes `interaction-summary.json` on normal and abort exits (`TestCorrectionRedispatch_RecordsInteractionOutcome`, `TestCorrectionRedispatch_ExhaustionRecordsRejectedAgain`).
+- **The scout-eval-materialization correction round-trip runs against the real `evalgate.materializationGate`.**
+  - Remediation directives drop the "do not change unrelated files" clause so missing `.evolve/evals/<slug>.md` files can be created.
+  - Non-complying re-dispatches keep failing; `materialization_correction_delivery_test.go` sits in `core_test` to break the `evalgate` import cycle.
+  - Pinned by `TestMaterializationCorrectionDelivery_RemediationReachesReDispatchAndClearsTheRealGate` and `TestMaterializationCorrectionDelivery_NonComplyingReDispatchStaysRejected`.
+- **RUNG 2** (`mergerung2.go`) reviews only hunks intersecting between the audited and rebased diffs, escalating to RUNG 3 on entanglement. Empty intersections pass without calling the injected reviewer; LLM resolutions require `ResolutionMatchesAudited` patch-id verification, and malformed diffs fail closed.
+- **`isActiveMintPhasePath`'s exemption is clamp parity, not provenance.**
+  - With OS sandbox off, `verifiedActiveMints` exempts only `.evolve/phases/<name>` and `phase.json` for registered, TTL-fresh, valid specs.
+  - It `Lstat`s small regular files, checks `PhaseSpec` validity (`ValidateUserSpec`), and checks kebab-case `mintNameRE` before filesystem access.
+  - Pinned by `TestIsActiveMintPhasePath` and `TestVerifiedActiveMints`.
+- **A judgment phase's FAIL verdict teaches without halting** (`judgment_lesson.go`).
+  - `premise-challenge`, `plan-review`, and `adversarial-review` return FAIL with `err == nil`, bypassing `recordFloorVerdictFailure` and `recordFailureLearning`.
+  - `recordJudgmentLesson` writes carryover todos rather than `FailedRecord`, preventing objecting phases from halting batches.
+  - Pinned by `TestRecordAndBranch_PremiseChallengeFAILTeaches`, `TestRecordAndBranch_PremiseChallengeFAILDoesNotRecordFailedApproach` and `TestJudgmentLessonFullPath_PremiseChallengeSentinelFAILTeachesWithoutHalting`.
+- **The Task Contract reaches any phase that asks for it.** `seedTaskContract` seeds tdd, build, audit, and any catalog phase listing `task_contract` in `prompt_context` (such as `code-review`). Pinned by `TestSeedTaskContract_AUserPhaseThatAsksForItInPromptContextGetsTheBlock`.
+- **The code-review phase's findings are recorded at the completion boundary** (`review_findings.go`, [ADR-0124](../adr/0124-code-review-phase.md)).
+  - When a `code-review` dispatch completes with any verdict but FAIL, `recordReviewFindings` hands the workspace, the cycle and the round to `internal/codereview`. The round is `codereview.RoundFrom` over the persisted `CompletedPhases`, so the delta re-review is round 2 on resume too.
+  - `internal/codereview` appends findings to `defect-ledger.json` and core emits `REVIEW_FINDINGS` stamped with run id and `codereview.Settings`.
+  - Both `phaseCompletionRecord.persist` and `recordBatchMember` call it; FAIL and SKIPPED reviews record nothing.
+- **An optional evaluate phase degrades on an exhausted correction ladder** (`correction_exhaustion.go`, [ADR-0124](../adr/0124-code-review-phase.md) fix round 1, H2).
+  - `Orchestrator.skippableOptional` is the one optional-phase predicate: not configured mandatory (`isConfiguredMandatory`), a catalog spec that is `Optional`, and not in the ship floor. `optionalInfraSkip`, `postShipObserverSkip` and the exhaustion degrade all call it, so a phase the operator lists in `config.mandatory_phases` is never skipped by any of them.
+  - `degradesOnExhaustion` matches optional evaluate phases past the ship floor; `degradesRejection` degrades present malformed deliverables while absent ones abort (`TestOptionalSkip_RealDeliverableGateFreshAndResume`).
+  - `reviewInputFor` sets `ReviewInput.BreakerExempt` from `degradesOnExhaustion`, suppressing breaker-count escalation and salvage re-prompts.
+  - `rejectAfterCorrections` (fresh, records failure learning) and `reviewResumedDeliverable` (resume, records none) degrade through `degradeExhaustedReview` to WARN, `contract_exhaustion_skip`, and SKIPPED.
+  - `noteContractExhaustionSkip` appends the ledger row and emits `REVIEW_SKIPPED{reason: malformed}` with the round for `code-review`.
+  - Pinned by `TestReviewWithCorrections_AnOptionalEvaluatePhaseThatExhaustsItsCorrectionsIsSkippedNotAborted`, `TestReviewWithCorrections_ABreakerExemptLadderNeverWarnsOfABreakerThatCannotOpen`, `TestReviewWithCorrections_AnOptionalEvaluatePhaseWhoseDeliverableIsAbsentStillAborts`, `TestReviewWithCorrections_AnotherOptionalEvaluatePhaseDegradesWithoutAReviewSignal`, `TestReviewWithCorrections_ADegradedReviewStillRecordsItsFailureLearning`, `TestReviewWithCorrections_ASkippedReviewNamesTheRoundItWouldHaveBeen` and `TestReviewWithCorrections_OneCorrectionIsCountedInTheAbortMessage`.
+  - Pinned also by `TestReviewWithCorrections_AnAbortWithNoCorrectionsTeachesTheRetroItsFirstAttempt`, `TestReviewResumedDeliverable_AResumedReviewIsBreakerExemptAndDegradesLikeAFreshOne`, `TestReviewResumedDeliverable_StillAbortsOutsideTheDegrade`, `TestReviewWithCorrections_APhaseOutsideTheOptionalEvaluateClassStillAborts`, `TestCodeReviewCompletion_RecordsItsFindingsAsShadowRowsAndSignalsThem`, `TestCodeReviewCompletion_ASecondDispatchIsRoundTwo`, `TestCodeReviewCompletion_AFailedReviewOrAnotherPhaseRecordsNothing`, `TestDispatchEvaluateBatch_RecordsTheCodeReviewsFindingsLikeTheSerialPath` and `TestJudgmentLesson_WiredInLockstepWithFloorRecorder`.
+- **`judgmentTeachingPhases` is an explicit set, never derived.**
+  - The derivation (`remediationDenied[p] && !isAuthoritativePhase(p)`) sweeps in `PhaseRetro` and `PhaseDebugger`.
+  - Retro writes lessons, so teaching from a retro FAIL recurses into its output. `recordFailureLearning` excludes `PhaseRetro` by a guard that a derived call skips.
+  - Audit is absent because it is authoritative and `recordFloorVerdictFailure` already records it.
+  - `plan-review` is listed without a catalog `phase.json` so the lesson works when it gets one.
+  - Pinned by `TestJudgmentLesson_ControlPhasesDoNotTeach` and `TestJudgmentLessonEndToEnd_ControlPhaseFAILReachesNoPlannerPrompt`.
+- **Token telemetry S4 projects the terminal try counts into the timing entry and usage sidecar.**
+  - `recordPhaseOutcome` threads `PhaseOutcome.Tokens` into `phase-timing.json` and `<phase>-usage.json` beside `cost_usd`.
+  - Legacy sidecars without tokens still parse with zero-valued `Tokens` through `omitempty`.
+  - Pinned by `TestRecordPhaseOutcome_ProjectsTokensToSidecarAndTiming` and `TestSidecar_LegacyWithoutTokensParses`.
+- **`writeCatalog`'s overflow bucket points to `phase-inventory.json` instead of enumerating names.** When the catalog exceeds `maxEnrichedCatalogCards`, overflow cards omit names and bare lists. A one-line pointer to `phase-inventory.json` preserves selectability without prompt bloat. Pinned by `TestWriteCatalog_OverflowNotEnumerated`, `TestWriteCatalog_PointerLinePresent`, `TestWriteCatalog_PointerLineRequired_Negative` and `TestWriteCatalog_NoOverflow_NoPointer`.
+- **The advisor's Plan path writes its raw plan through the artifact-completion contract, not stdout.**
+  - The brain writes `routing-plan.json` and the bridge reads it back, matching every phase agent and replacing stdout scraping.
+  - The orchestrator persists its clamped result as `phase-plan.json`, so raw proposal and clamped decision both survive.
+  - Pinned by `TestPhaseAdvisor_PlanParsesArray`.
+- **A stub persona in a prompt test cannot see a real schema conflict.**
+  - Tests injecting `WithPersona("PERSONA BODY")` miss the response-schema example inside `agents/evolve-router.md`.
+  - When that example omits a field (for example `{cli,tier}`) before the Go-appended example, the prompt shows two schemas and the field drops.
+  - `realRouterPersona` loads `agents/evolve-router.md` through `runtime.Caller` from the worktree so goldens test the shipped persona.
+  - Pinned by `TestComposePlanPrompt_RealPersonaExistingExampleCarriesTierAndCLI` and `TestRealPersonaFrontmatterOutputFormatEnumeratesTierCLI`.
+- **The audit-binding verdict-cache write is a projection, not a second record, and fails closed.**
+  - `recordAuditBinding` projects the audit verdict into the content-addressed verdict cache keyed by the binding's worktree tree SHA.
+  - It writes only for `verdictcache.Reusable` (never FAIL or SKIPPED) when `verdictcache.ProbeEligible` passes.
+  - That probe reads the worktree's own base commit, never `projectRoot` HEAD, which diverges when sibling lanes ship mid-cycle.
+  - Writes fail closed while lookups fail open: a poisoned Put affects future consumers, so missing bases or write errors skip Put.
+  - `worktreeContentSHA` computes both `WorktreeTreeSHA` and the cache key identically.
+- **`buildSelfCheck` is a false-green backstop because a builder's self-report can lie.**
+  - A builder can break a unit test, pass its own ACS check, and hand off green; without this check, audit finds it later.
+  - Running changed packages' unit tests after build records ground truth for audit and retro.
+  - It runs unit tests only (no `-tags integration`) so flaky live-launch tests stay out while real regressions fail.
+  - Like `build-gofmt` and `build-derived-regen`, this runs deterministically, uses best effort, and never aborts; audit stays verdict authority.
+- **The build-entry graduation guard can abort, unlike the WARN-only `buildSelfCheck`.**
+  - A new package with no committed files at HEAD and absent from `go/.apicover-enforce` FAILS build with `abort_reason`.
+  - Enrollment is a shipping duty the builder must finish, not a defect left for audit.
+  - `buildGraduationCheck` reuses `ciparity.NewUngraduatedPackages` over the same changed-path list as `buildSelfCheck`.
+  - It fails open (empty reason) when the worktree is empty or the enforce list is unreadable.
+- **A graduation abort message is the remediation interface, not just a diagnosis.**
+  - `buildGraduationCheck` spells out two copy-paste edits per ungraduated package: the line for `go/.apicover-enforce` and the `apicover_named_test.go` path.
+  - It names the repo-wide enforce list (never the per-cycle ACS coverage gate) because builders lack the ADR context.
+  - Multiple flagged packages each get their own two edits.
+  - Pinned by `TestBuildGraduationCheck_MessageEmitsTheExactTwoEdits`, `TestBuildGraduationCheck_MessageIsPerPackage` and `TestBuildGraduationCheck_MessageDistinguishesTheTwoApicoverGates`.
+- **No raw `carryover_summary` writer can exist below `EVOLVE_PHASE_IO=enforce`.** A populated carryover backlog must stay out of `Context["carryover_summary"]` on off/shadow requests, keeping both that key and `PhaseInput` zero. A carryover byte cap bounds the typed envelope and permits no legacy Context write. Pinned by `TestPlanCycle_CarryoverSummary_NoRawWriterBelowEnforce`.
+- **`worktreeContentSHA` binds declared content only, never untracked residue.**
+  - Declared content means tracked files, staged additions from `git add`, tracked disk changes, and paths in build and TDD reports.
+  - Since F43 part 2 (2026-09-28) it calls `shipmanifest.TakeShipTree` after `git add -u`, read through `gitReadIn` over `gitCapture`.
+  - It takes `cs.WorkspacePath` and returns empty without one, because without reports the ship tree is unknown.
+  - Unstaged untracked files (reproducers, coverage files, scratch files) stay out of the audit binding and verdict-cache key.
+  - It avoids `HEAD^{tree}` because omitting unstaged tracked edits makes dirty lanes bind a base-identical SHA.
+  - A residue-only worktree keeps its base identity exactly, because `ProbeEligible` uses non-base identity to detect cacheability.
+  - Pinned by `TestWorktreeContentSHA_ExcludesUnrelatedUntrackedResidue`, `TestWorktreeContentSHA_StagesDeclaredNewFile`, `TestWorktreeContentSHA_CapturesUnstagedTrackedModification`, `TestWorktreeContentSHA_ResidueOnlyWorktreeKeepsBaseIdentity`, `TestEmitPhaseBindings_AuditBindingTreeExcludesUnrelatedResidue`, `TestWorktreeContentSHA_BindsTheTreeTheAuditSealed`, `TestWorktreeContentSHA_WithoutAWorkspaceBindsNothing` and `TestEmitPhaseBindings_AuditBindingHoldsTheDeclaredUntrackedDeliverable`.
+- **`phaseAgentName` is a static phase→agent name table, not a phase-package lookup.**
+  - `core` cannot import `internal/phases/*` without an import cycle, so this table resolves `.evolve/profiles/<agent>.json` inside `core`.
+  - Each value strips `evolve-` from `AgentPromptName()`, matching `phases/runner/runner.go`.
+  - A phase with no LLM agent (for example ship) is absent; a miss yields nil, which `ValidatePin` passes through.
+  - Since L1b, `phaseProfile` checks this table then `<phase>.json`, so minted phases resolve while unprofiled phases yield nil (2026-10-06, ADR-0119).
+  - Pinned by `TestPhaseAgentName_ValuesResolveToCheckedInProfiles`, asserting every value resolves to a real profile file on disk.
+- **Threading the cycle goal into the advisor's `RouteInput.GoalText` is the precondition for goal-aware planning** — selecting or minting a design phase. Pinned by `TestOrchestrator_ThreadsGoalTextToPlanner`.
+- **Routing `Stage=Shadow` computes and ledgers a routing decision every iteration but never overrides the static state machine's phase transitions.** Pinned by `TestOrchestrator_Shadow_LogsTesterInsert_StaticPathUnchanged`.
+- **A trivial-cycle digest makes `tdd` skippable; the kernel-validated override (`CanTransition` + `SpineSatisfiedUpTo`) is what adopts the router's scout→build shortcut.** Pinned by `TestOrchestrator_Enforce_TrivialCycle_SkipsOptionalMiddle`.
+- **Phase-timing entries stamp each phase's archetype (plan/build/evaluate/control) from `phasespec`.** Using that single source lets roll-ups bucket time into productive, checking, planning, and recovery. Pinned by `TestPhaseTiming_ArchetypeClassified`.
+- **Every `PhaseRequest` carries a run id across `RunCycle`, resume, and failure-learning retro.** The bridge uses it to mint run-scoped tmux sessions and attribute ownership. Pinned by `TestCB5_EveryDispatchedPhaseCarriesRunID`, `TestCB5_ResumePathCarriesRunID` and `TestCB5_FailureLearningRetroCarriesRunID`.
+- **The per-cycle challenge token** (8-byte hex minted in `RunCycle`) passes through `Context["challengeToken"]`. Scout consumes it to bind evals and anti-replay fallback. Pinned by `TestRunCycle_MintsChallengeToken` and `TestRunCycle_PreservesSuppliedChallengeToken`.
+- **Audit/TDD-phase build-artifact churn recovery.**
+  - When a guarded phase dirties only `go/evolve` or `go/bin/evolve` in the main tree, the orchestrator discards it, warns, and continues.
+  - Other dirty main-tree paths abort through the tree-diff guard and never revert operator files.
+  - A TDD tracked-file leak moves into the active worktree and restores main to HEAD.
+  - Pinned by `TestOrchestrator_AuditLeakRecover` (`binary_churn_recovered`, `non_binary_leak_aborts`, `mixed_leak_still_aborts`) and `TestTDDLeakRecover`.
+- **cwd vs write axis.**
+  - Every phase subprocess runs with cwd set to the cycle worktree, but write permissions still key off `worktreePhase`/`WorktreePhase` and `writes_source`.
+  - An advisor-minted phase defaults to writable unless `writes_source:false` is set; cwd alone grants no write permission.
+  - If worktree provisioning fails in a sequential cycle, phases run with `Worktree=""` and the role-gate blocks writes loudly.
+  - A fleet lane defers instead (see `LaneDeferral`), because the bridge refuses fleet launches with no worktree.
+  - Pinned by `TestCB1_EveryDispatchedPhaseCarriesWorktree`, `TestCB1_WriteAxisUnchanged`, `TestCB1_ProvisioningFailureDegradesToEmptyWorktree`, `TestInsertedPhaseWritableInheritsWorktree` and `TestInsertedReadOnlyPhaseDoesNotGetWorktree`.
+- **`WorktreePhase` reads `phasecontract.SourceWriterPhases` (build, tdd, `test-amplification`, `bug-reproduction`).**
+  - The role guard lets those phases write into the worktree, and `shipmanifest.ReportFiles` reads each report.
+  - `TestSourceWriterPhases_AreTheRealTreeCatalogsSourceWriters` fails if the list drifts from `writes_source` specs.
+  - Pinned also by `TestWorktreePhase` and `TestRole_EverySourceWriterPhaseMayWriteItsLaneWorktreeAndAReaderMayNot`.
+- **`discardMainLeak` requires a tracked path**: it shells out to `git checkout HEAD`, so it errors on an untracked file even if gitignored. Pinned by `TestDiscardGitignore`.
+- **Phase-outcome single chokepoint.**
+  - Every terminal phase dispatch (advance, retry exhaustion, bad verdict, gate reject, tree abort, ledger failure) records once.
+  - It records `PhasesRun`, `phase-timing.json`, and `<phase>-usage.json` with the phase's verdict (never invented PASS) and non-empty `abort_reason` on abort.
+  - Pinned by `TestPhaseOutcome_TreeGuardAbort_RecordsBuildOutcome`, `TestPhaseOutcome_AbortPaths_AlwaysRecordTimingAndUsage`, `TestPhaseOutcome_NeverInventsPass` and `TestPhaseOutcome_SingleChokepoint_OneRecordPerDispatch`.
+- **Control-plane recovery routing.** A `CONTROL_PLANE_VIOLATION` ship error recovers through BUILD (diff owner) instead of re-audit, preventing an infinite loop. Pinned by `TestRunCycle_ShipControlPlaneViolation_RebuildsThenShips`.
+- **Deterministic failure-learning floor.** When retro degrades (runner error or non-canonical verdict), the orchestrator writes `retrospective-report.md` and a lesson YAML under `.evolve/instincts/lessons/`. Pinned by `TestRecordFailureLearning_RetroRunnerError_WritesDeterministicArtifacts` and `TestRecordFailureLearning_NonCanonicalVerdict_WritesDeterministicArtifacts`.
+- **`optionalInfraSkip` checks the configured mandatory phase set, not a hardcoded ship check.** Any mandatory phase stays protected from infra skip even when Optional in its catalog spec. Pinned by `TestMandatoryPhaseNeverInfraSkipped` and `TestShipNeverInfraSkipped`.
+- **A phase minted at cycle start becomes both dispatchable and routable with no recompile** — the same path a built-in phase takes. Pinned by `TestRegisterMintedPhases_MakesPhaseDispatchableAndRoutable`.
+- **`recordPhaseOutcome` derives the context-fill projection at one chokepoint.**
+  - `phaseOutcomeFrom` copies `ResolvedModel` (tier) and `Tokens` from `PhaseResponse`, then `recordPhaseOutcome` calls `contextfill.WindowSizeForTier(out.ResolvedModel)`.
+  - Unresolvable tiers return `contextfill.ErrInvalidWindow` and leave `ContextFillRatio` and `ContextWindowHot` at zero instead of guessing.
+  - Pinned by `TestRecordPhaseOutcome_ProjectsContextFillWhenTierResolvable`, `TestRecordPhaseOutcome_ColdPhaseIsNotFlaggedHot`, `TestRecordPhaseOutcome_UnresolvableTierLeavesContextFillZero`, `TestRecordPhaseOutcome_ZeroTokensRecordsZeroFillNotHot` and `TestPhaseOutcomeFrom_CarriesTierProvenanceAndTokens`.
+- **`RetroDecision` is prefix+suffix composed.** Without `disposition.json`, the disposition gate prepends `disposition-gate:` and keeps the branch decision (for example `proceed:`) as suffix. Pinned by `TestOrchestrator_RetroPASS_DoesNotRouteToShip`.
+- **Recurring audit-fail disposition has two modes**: strict mode blocks on 2 distinct `code-audit-fail` records; fluent mode (the default) proceeds with awareness and ends the cycle. Pinned by `TestOrchestrator_RetroFAIL_RecurringAudit_FluentEnd`.
+- **A debugger serving a fleet-rebase recovery returns its tree to `resumeFleetRebaseAfterDebugger`.** The tree commits on the fork point, rebases, pends, and routes through `routeRebasedExplanation`. Other recoveries honor the debugger's target (`ship_recovery_debugger.go`).
+- **The fleet-rebase recovery** (`recoverFromShipError`, `ship_recovery.go`, ADR-0049, ADR-0105). It is a chain of steps with no LLM.
+  - A contention error (a sibling lane moved main) waits a jittered backoff before the recovery, so lanes in lockstep do not collide again. Other errors recover at once.
+  - The pre-screen `ClassifyFleetRebaseCandidate` runs before the replay. A candidate that main already holds ends with no replay and no audit. A pre-screen error does not stop the recovery: the rebase runs and reports its own failure.
+  - A predicted conflict gets no unwind. The rebase finds the same conflict, and one code path routes it to the debugger.
+  - The rebase replays the lane onto the new main. A conflict only in generated projections (for example `control-flags.md`) is regenerated from the merged source. A conflict on any other path is overlapping work and goes to the debugger.
+  - After a real unwind, the recovery pends the change whatever the replay did. An aborted replay leaves the carrier, and the pend restores the audited shape that the debugger and a re-ship expect.
+  - A legacy cycle (no explanation contract) tries RUNG 2, and else goes to Audit with a WARN that names the reason. RUNG 2 reviews only the hunks that intersect, and its resolution must match the audited patch-id (`TestRecoverFromShipError_ALegacyCleanRebaseIsAuditedAgainForAStatedReason`, `TestRunCycleFromPhase_ALegacyRebaseWhoseMainMovedIsAuditedAgainForAStatedReason`).
+  - RUNG 0 (`compositionCarryForward`, the `trivial-rebase` carry) is retired since 2026-10-21. Its snapshot diffed `main...git_head`, and `git_head` is the tip of main when the audit was bound, not the audited change. Thus it did not carry a real rebase. The live ledger held 45 carry records, and all were `identical-rebase` records of the identity carry (ADR-0105 B3). Every new cycle has an explanation contract, so the identity carry serves the callers of RUNG 0.
+  - The recovery calls `router.Recover` directly, so it works when no routing strategy is wired. Every target of the recovery chain is a legal edge from ship in the default graph (`TestRecover_EveryRecoveryRouteIsALegalEdgeFromShip`). The recovery still refuses an illegal edge, because `WithLegalGraph` can change the graph (`TestRecoverFromShipError_ARouteTheStateMachineForbidsAborts`).
+- **The rebased explanation** (`routeRebasedExplanation`). It moves the base binding to the fork point. When the host proves the change byte-identical, the approved Build stays: the carry ships it, else Audit runs again. Otherwise the snapshot is invalidated and Build writes the explanation again. Only a change pending on the fork point is rebound, because Audit reads `git diff HEAD`. A committed change goes to Build, whose normalisation pends it.
+- **The unwind** (`unwindBeforeFleetRebase`, `ship_recovery_unwind.go`). It takes ship's inbox consumption out of the change that the rebase replays, so the rebased change is the one that Audit reviewed. `unwindShipCommit` puts one carrier commit of the audited tree on the audited base, or says why it declined and changes nothing. `consumptionDecline` holds only when HEAD differs from the audited tree by whole consumption pairs. A pair is an item removed from the inbox root and written to `consumed/` under the same name.
+- **A continuation lane reaches the identity proof** (ADR-0128, plan component Q12). The B1 unwind declines for a consumed item that released a continuation, and `unwindBeforeFleetRebase` returns `unwindKeepsConsumption`, because the pointer is only in ship's commit. After a clean rebase, the recovery pends ship's replayed commit on the fork point. The rebind (`explanationdocs.RebindIdenticalRebase`) does not count ship's consumption in the identity, and the released continuation stays in the pending change. The identity carry declines that tree, because ship re-proves the carry on the bytes, so the route is Audit, not Build. When the proof cannot run, `routeRebasedExplanation` writes `identity proof skipped` and emits `ORCHESTRATOR_IDENTITY_PROOF_SKIPPED` with `fields.reason`, not "not proven identical".
+- **`ResumeOptions` has seams with production defaults.** `MainAhead` counts the commits of `origin/main` past a base (`git rev-list --count`). `Now` is the clock, `PathExists` is `os.Stat`, and `Log` takes the discovery lines (discarded when nil). `MaxAge` comes from policy `resume.max_checkpoint_age_h` when it is zero.
+  - `AllowHeadMoved` waives the age check. `LoadResumeState` sets it when the operator names the state file in `EVOLVE_CYCLE_STATE_FILE`, which is the deliberate override. No env flag sets it (`EVOLVE_RESUME_ALLOW_HEAD_MOVED` was retired in cycle 15).
+- **The orchestrator listens to the Signal Center (`signal.go`, ADR-0101 S1).**
+  - `recordPhaseOutcome` is the first producer. Listeners observe and never decide; `observeSignal` reports evidence while floors keep verdicts and halts.
+  - Lock order: the Center releases its lock during delivery, so `observeSignal` takes `signalMu` only and never calls `Emit`.
+  - `signalMu` keeps `SignalSummary` safe during concurrent drain, pinned under `-race` by `TestSignalSummary_IsSafeToReadWhileTheCenterDelivers`.
+  - A WARN or FAIL `phase.outcome` or `cycle.sealed` event uses one stderr-sink format instead of per-chokepoint hand formatting.
+- **`signal_cycle.go` adapters convert existing typed values into Events at owning chokepoints.** They emit `cycle.sealed` and `system.failure` at `completeCycle` (and abnormal epilogue), `ship.error` at `recordShipError`, and `quota.paused` at `pauseForQuota`. Producers observe; decisions stay put.
+- **A phase's WARN/FAIL `phase.outcome` event carries its error-severity diagnostic codes** in `fields.diagnostic_codes`, comma-joined; an uncoded FAIL carries no such field. Pinned by `TestEmitPhaseOutcome_FailCarriesTheDiagnosticCodes` and `TestEmitPhaseOutcome_UncodedFailCarriesNoCodesField`.
+- **`emitShipError` projects only the triage whitelist (`shiperr.SignalDebugKeys`) from `ShipError.Debug`.** Non-whitelisted keys and empty values stay out. Pinned by `TestEmitShipError_ProjectsSignalDebugKeys`.
+- **The orchestrator holds the ship-window lease only for a fleet-rebase recovery** (`shipwindow_hold.go`, since 2026-10-19). An audit PASS takes no lease, because the ship phase takes it over its binding check and its push ([internal-phases-ship](internal-phases-ship.md)). `TestRecordAndBranch_AnAuditPassLeavesTheShipWindowFreeForASibling` (integration tier) pins it.
+  - `recoverFromShipError` and `resumeFleetRebaseAfterDebugger` take the lease (`holdShipWindow`) before the rebase onto `main`. The lease then covers the rebase, the composed-tree gates of the identity carry or the composition carry, and the re-ship.
+  - `keepShipWindowOnlyForShip` keeps the lease only for a route to Ship. A route to Audit, Build or the end releases it, so no LLM phase holds it.
+  - `runPhase` runs the ship in a context marked with `shipwindow.WithHeld`, so the ship does not take the lease again. It releases the lease when the ship returns. `RunCycle` and the resume loop also release it on exit.
+  - A canceled wait WARNs and the recovery goes on unleased. A break of a live holder at the TTL emits `ORCHESTRATOR_SHIP_WINDOW_LEASE_BROKEN`.
+  - The lease beats while the orchestrator holds it ([internal-shipwindow](internal-shipwindow.md), D4), so a recovery longer than the TTL keeps it. A lease that the holder lost emits `ORCHESTRATOR_SHIP_WINDOW_LEASE_BROKEN` with `fields.role=holder`, and the re-ship sees the loss at its push check. `WithShipWindowOptions` injects the clock and the ticker for tests. `defaultShipWindowTicker` is a package variable like `backoffSleep`. `TestMain` sets it to an inert ticker once, so that the many orchestrator tests that never set `WithShipWindowOptions` start no real beat.
+  - Pinned also by `TestShipWindow_TwoLanesWithSectionsLongerThanTTLNeverOverlap` and `TestHoldShipWindow_ALostLeaseSignalsTheHolderAndTheReShipSeesIt`.
+  - Pinned by `TestRecoverFromShipError_HoldsTheShipWindowFromTheRebaseThroughTheReShip`, `TestRecoverFromShipError_ARebaseRoutedToAuditReleasesTheShipWindow`, `TestRunPhase_OnlyTheShipRunsInsideAHeldWindowAndReleasesIt`, `TestKeepShipWindowOnlyForShip_KeepsTheHoldOnlyForAReShip`, `TestHoldShipWindow_ACanceledWaitRecoversUnleasedWithAWarn`, `TestHoldShipWindow_BreakingAHungHolderSignals` and `TestReleaseShipWindow_AReleaseFailureWarnsAndClearsTheHold`.
+
+## Core file group 3 rationale
+
+The reasons that the comments of the decision, disposition, dossier, failure-learning, lane-scope, leak-recovery, scoped-merge and mint-exemption files carried. The code and the tests state the what.
+
+- **Decision-branch reason strings are a contract.**
+  - The reason prefix (`proceed:`, `retry-with-fallback:` and the rest) is grepped by dashboards and scenario pins.
+  - When the advisor agrees with the deterministic decision, the deterministic reason string is kept.
+  - A rerun target clamps to the upstream phases (audit, build, tdd). Re-shipping is the dedicated RESHIP action. Thus `rerun_phase: ship` must not become a reship that skips the precondition.
+  - A nil validation plan writes `[]`, so a validated-clean plan differs from validation that never ran.
+- **Disposition vocabulary.**
+  - An out-of-vocabulary value is rejected with the offending field named, so a document that parses as JSON still fails the gate.
+  - The routing term is `console`, not `escalate`: one vocabulary with the route field of ADR-0074 and the plan-time gate.
+  - The seeded skeleton leaves `Reason` empty, so the auditor's upgrade is a value edit and not a shape edit.
+  - Seeding never clobbers an existing disposition file.
+  - The defect-ledger gate is the loud enforcement.
+- **Dossier and digest identity.**
+  - The dossier producer takes phase timings as a parameter. `RunCycle` writes `phase-timing.json` in a deferred call that lands after the producer. A re-read then finds no phases.
+  - The dossier builder has no `ContractVerifier`, so `DeliverableValid` stays false and the live floor owns reconcile.
+  - `backfillFailReasons` reads only orchestrator-authored phase-timing state, never an agent-writable file, so a failure identity cannot be forged from the workspace.
+  - Display and identity are two projections of one reason string. The digest, the dossier and `audit-fail-reason.json` keep the reason verbatim. Only the hash input is normalized.
+  - The fingerprint carries the phase as a prefix and as a hash input, so two failures that differ only in phase never share an id.
+  - The boilerplate router and epilogue templates are single sources shared with their detectors, so the writer and the content-free check cannot drift.
+  - The boilerplate patterns are anchored at both ends, so appended text makes a reason content-bearing.
+  - Cause chains grow prefix-first, so the cause head is tail-kept.
+- **Failure advisor trust boundary.**
+  - The model sees the neutralized pane, but the promoted `pane_substr` is matched against RAW panes. A quoted neutralization artifact then promotes a signature that can never fire.
+  - `parseFailureAdvice` applies the checks of `recovery.PromoteAdvice` early, so a bad verdict fails at the parse with the raw output in the error.
+  - The hook scans the agent-stripped pane, so a novel wedge that quotes a seeded signature in diff content is not read as already classified.
+  - It passes an empty prompt on purpose: the echo half is neutered by the protect list.
+  - A pane the registry already classifies gets no LLM consultation.
+  - The advise timeout is long enough to learn one novel signature. Each promotion saves about 20 minutes of `maxExtends` burn. The abort never hangs on a wedged advisor.
+  - A composition-root enforce flip with no adviser wired skips the advise-then-promote path silently. Thus `FailureAdviserWired` exists.
+- **Failure learning.**
+  - `phaseOutcomeFrom` records a canonical agent verdict as-is and synthesizes FAIL for anything else, so a synthesized PASS is structurally impossible.
+  - `recordPhaseOutcome` is the one chokepoint, so `PhasesRun`, `phase-timing.json` and `<phase>-usage.json` agree.
+  - The learning gate orders incomplete, canceled and quota-deferred.
+  - A cancellation is an operator stop, and an all-families quota exhaustion is a resume checkpoint: neither is evidence that the phase failed.
+  - The cancel check comes BEFORE the quota sentinel.
+  - A ship dispatch explanation is preserved for the coherence floor even when the quota boundary skips learning.
+  - A missing persona doc is a known configuration absence and learns deterministically with no LLM dispatch.
+  - `completeRetro` is a divergent twin of `phaseCompletionRecord.persist`, kept and named. A PASS retro must still deliver a valid disposition that agrees with the digest. If not, the completion surfaces a gate reason.
+  - An out-of-band retro keeps the no-main-tree-cwd invariant.
+  - The recorder and the learning engine are built lazily for an orchestrator assembled as a literal. The clock goes through a closure and the Center through an accessor. Tests swap `o.now` and apply `WithSignalCenter` after construction.
+- **Final-verdict floor.**
+  - Only an authoritative phase (the resolved ship floor plus ship) sets `FinalVerdict`.
+  - A later non-floor phase must not clobber it: its non-PASS outcome is appended to `VerdictsNotAdopted`.
+  - A non-floor phase degrades to SKIPPED with a WARN only after the floor passed.
+  - Before that, an unparseable verdict of scout, triage or intent stays cycle-fatal.
+- **Lost-landing floor.**
+  - An absent or unreadable `ship-error.json` means ship never ran.
+  - Any other reading invents a landing loss on every pre-ship cycle.
+- **Lane scope.**
+  - `scoutArtifactName` derives from the phasecontract registry. A frozen copy degrades goal-hash normalization into its fail-open branch when the registry moves. That is a lane-identity bug that looks like an absent report.
+  - `LaneScope` is an alias of the leaf declaration because exactly one non-test file may declare the wire tags.
+  - A broken or empty pin falls back to the legacy env fleet scope with a WARN. It never aborts. It never yields a silently empty contract.
+  - The scope is pinned to disk BEFORE any phase output exists.
+  - The LAST fenced JSON block with a `goal_hash` wins, since the Decision Trace is the final block of a report.
+- **Leak recovery.**
+  - The deliverable-path test matches a directory prefix but needs exact equality for a file, so a look-alike name cannot false-positive.
+  - `-uall` lists every untracked file, so leaks relocate at file granularity.
+  - A tracked-edit relocation assumes the worktree copy is at HEAD (the caller checks), so it never clobbers independent work.
+  - `git checkout HEAD -- p` resets index and tree, so a staged-only leak is discarded too.
+  - A non-zero git exit comes back as `(c != 0, e == nil)`. The code branches on it. It never wraps a nil error, because that renders `<nil>` and breaks `errors.Is`.
+  - `git check-ignore -q` exits 0 when ignored and 1 when not.
+  - A launch error on `git diff --quiet` counts as not clean, so the caller takes the conservative discard path.
+  - `moveFile` copies and removes when `os.Rename` fails with EXDEV across mounts.
+  - Build artifacts a builder may rebuild into the main tree, non-deliverable `.evolve/` state at any depth, and bare directory entries from `-uall` are legitimate.
+  - The evolve deliverable prefixes (`evals/`, `phases/`, `commit-prefix-scope.json`) flow only through worktree-based phases and must never escape.
+- **Mint exemption.**
+  - Registry names are attacker-influenceable path segments, so the kebab-case floor runs BEFORE any filesystem access, and a forged `../x` never leaves `.evolve/phases/`.
+  - The spec read is capped at 1 MiB against a planted giant file.
+  - A mint writes EXACTLY `phase.json`: a companion payload still fires the guard.
+  - With the OS sandbox off, any on-disk `phase.json` is forgeable, so the exemption trusts clamp parity and not provenance.
+  - It reads after `Lstat`, so a FIFO, a symlink or an oversized file is never read.
+- **Scoped merge review (rung 2).**
+  - The reviewer is injected so the core stays pure, and a nil reviewer leaves the rung dark.
+  - An empty intersection is compatible and wastes no review.
+  - A malformed diff or hunk header fails closed: a non-nil error, no reviewer call, no partial result.
+  - A resolution is trusted by recomputed patch-id and never on the reviewer's word.
+  - A zero-count old-side range is a unit-width point, so an insertion still overlaps a change that spans it.
+  - `scopedReviewMethod` mirrors the ledger constant because core cannot import the ledger adapter, and the two strings must stay identical.
+- **Errors.**
+  - `ErrArtifactTimeout` covers exit 81.
+  - Exit 127 (a missing binary) is NOT transient: an absent CLI is an environment defect and must fail loud.
+  - `isArtifactTimeout` must never widen to the teardown union: it feeds only the exit-code and delivery-cause attribution of the failure-diagnostic writer.
+  - `ErrUnsafeConfig` marks a flow that can ship without the integrity floor (ADR-0060).
+- **Git seam.**
+  - `gitRunner` is the one git-execution seam of the package, so tests fake git.
+  - A dirty-path error propagates so the guard degrades to snapshot missed and never misreports leaks.
+- **Identity carry-forward (ADR-0105 B3).**
+  - After the rebind proved the pended change identical, the carry proves the same on the trees and runs the composed-tree gates under the fence.
+  - Any doubt returns false and the change is audited again.
+  - The gates count only when they ran on the tree that ship commits.
+- **Judgment lessons.**
+  - `plan-review` is listed although it has no catalog phase today, so the lesson works the day it becomes one.
+- **ADR pointers moved here:**
+  - ADR-0039 (audit-declared envelope), ADR-0044 (failure advisor and recorder), ADR-0045, ADR-0048 (shadow stage), ADR-0052 (agent identity), ADR-0072 (failure decision and dossier).
+
+## Core file group 4 rationale
+
+The reasons that the comments of the orchestrator, phase advisor, phase binding, self-check and graduation files carried. The code and the tests state the what.
+
+- **Orchestrator wiring.**
+  - `WithStageEvidence` wires the `StageRecorder` and `StageSealer` ports of shadow-contract K2. `RunCycle` and the resume entry open one recorder session when the cycle number is known. Both close and seal it in a `defer` on every exit path, so a failed, parked or cancelled cycle seals too. A hard kill is the one exit that cannot seal. The orphan seal (K2f) is to repair it.
+    - The seal runs on a context without the cancel of the cycle, bounded by `stageSealBudget`. The `exit` of the seal is `completed`, `failed`, `parked`, `deadline` or `unended`.
+    - A seal that fails emits `ORCHESTRATOR_STAGE_EVIDENCE_FAULT` and never changes the verdict of the cycle. A cycle with no decision seals nothing and stays quiet.
+    - `emitLadderDecision` is the emit site of the key `workflow.retry_ladder.stage`. It records the fields of the signal and `would_stop`.
+  - `PhaseBoundaryCheckpointer` and `QuotaBoundaryCheckpointer` are package-level hooks set by the checkpoint package, because core cannot import it without a cycle.
+  - `specFor` canonicalizes the phase name before the lookup, so the core and router spellings of one phase cannot miss each other.
+    - The registry is the single source of truth and wins over `builtinControlSpec`.
+    - `builtinControlSpec` only supplies the debugger's signal-driven successor for a phase with no registry entry.
+  - `successorStrategy` degrades to `literalSuccessorStrategy` on a catalog miss. Config selects among branches the state machine already deems legal and never invents one.
+  - A `PhaseMinter` must return a spec with `Optional=true`. A minted phase can never satisfy or displace the build, audit and ship floor.
+  - `CycleRequest.Env` and `Context` are copied, so a mutation after `RunCycle` starts never reaches an in-flight or completed run.
+  - `legacyExplanationTestStorage` is package-private on purpose. Only core's same-package legacy fake may opt out of the fresh-cycle explanation contract.
+    - `explanationContractVersion` has no exported option, so production callers cannot downgrade the mandatory contract.
+  - `gitHEAD` is not evidence that this cycle shipped, because a fleet sibling can move HEAD too. The outcome label reads the ship latch, and a HEAD read error counts as "no movement".
+  - `gitDirtyPaths` feeds the tree-diff guard, which snapshots it before and after each source-writing phase to catch a leak that escaped the sandbox.
+  - `safetyViolations` is computed once at construction over the wired state machine, config and catalog. A non-empty result makes `RunCycle` and `RunCycleFromPhase` fail closed with `ErrUnsafeConfig` before any phase runs, so an unsafe registry edit can never run a phase.
+  - `shipFloor` can only relax build and tdd. The router self-seals the non-removable evaluator regardless.
+  - `signalMu` is the first production mutex in core. The Signal Center holds no lock while delivering, `observeSignal` never emits, and no orchestrator path holds `signalMu` across an `Emit`.
+  - `currentRunID` is read atomically by the construction-time stamping ledger on every append, so goroutine-spawning observers read the run identity race-free. An empty value means no run is in flight and entries are not stamped.
+  - `WithWorktreeBase` and `WithWorktreeProvisioner` both set `o.worktree`. Production uses only the base override and tests use only the fake.
+  - `CatalogPublisherWired` exists because without a publisher a mid-cycle mint never reaches the live contract resolver.
+  - `HasRunner` is the composition root's read seam, because a phase the router nominates without a runner is silently skipped by the missing-runner escape hatch.
+- **Nil wiring defaults.** Each optional collaborator has a defined meaning when unset.
+  - A nil `planner` gives no advisor plan, so the kernel floor falls back to the never-skip spine. The planner is consulted once at cycle start, only at `Stage>=Advisory`, and its output is always clamped to the integrity floor.
+  - A nil `reviewer` is `noopReviewer`: every non-error, non-SKIPPED verdict is a success. When a reviewer returns `Approve=false`, the cycle aborts with its reason.
+  - A nil `observer` is `noopObserver`. `Start` is called once before each `runner.Run` and the returned cancel runs once after.
+  - A nil `contractVerifier` gives the salvage rung zero budget, so the correction ladder degrades to redispatch only.
+  - A nil `failureAdviser` leaves the hook inert. It is consulted only at `cfg.PhaseRecovery == StageEnforce`, and only for unclassified artifact-timeout panes.
+  - A nil `directivesProvider` means no directives. The provider is fail-open: it returns a possibly empty set and never an error.
+  - The identity carry and RUNG 2 never fire unless all three composition seams are set. A nil `scopedMergeReviewer` leaves RUNG 2 dark.
+  - A nil `catalogRefresh` skips the refresh, and a refresh error only WARNs and never blocks the cycle.
+  - A nil `modelCatalogLookup` skips the resolvability gate, while guardrail validation still runs.
+  - A nil `retryAdjudicator` is a supported production state: policy alone is enough authority to grant a retry.
+  - A nil `failureCountFor` disables retry tier escalation, and a nil `continuationFor` means continuations never adopt.
+  - The retry tier escalation counts the ids of the cycle claims (`processingClaimIDs`). An unreadable claim file or claim dir prints one WARN line on the stderr of the orchestrator, and the readable ids still count (`TestProcessingClaimIDs_NamesAnUnreadableClaimFile`, `TestProcessingClaimIDs_AnUnreadableClaimDirIsAWarnLine`).
+  - An empty `catalog` means only built-in phases exist. A nil `registrar` ignores `MintPhases`.
+- **Ordering in `NewOrchestrator` and `RunCycle`.**
+  - The outcome recorder reads the clock and the catalog live, because tests swap `o.now` after construction and mints change the catalog mid-cycle.
+  - The failure-learning engine is built after `o.carry`, because it mints through the one wired carryover lifecycle.
+  - The state machine receives its config-driven verdict-branch resolution only after the options settle the catalog. An empty catalog or spine order degrades to the literal table.
+  - The run-id stamping decorator wraps the ledger exactly once, at construction.
+  - `newCycleRun` returns a cleanup closure that `RunCycle` defers in its own frame, so the exit actions fire at cycle exit in LIFO order.
+  - `cycleRun` is the one addressable home for the dispatch loop's state. Late mutations by sub-methods stay visible to the exit defers and the next iteration.
+  - The exit defers keep these rules.
+    - The worktree preserve decision reads `cr.preserveWorktree` and `cr.cycleCompletedNormally` at defer-execution time.
+    - No exit path leaves a started cycle without its evidence trail.
+    - A graceful interrupt resumes the phase that was active. That defer runs before the abnormal epilogue marks the cycle aborted.
+  - The fresh-cycle marker is persisted before the first phase. A crash before Build then cannot turn a new cycle into a legacy exemption from the explanation contract.
+  - Phase timings are written in a deferred call that also runs when `RunCycle` returns an error, so partial timing data survives for inspection. Interaction outcomes are recorded on abort paths too.
+  - The content-addressed audit-reuse probe is shadow only. It runs before the loop, against a preserved or re-dispatched worktree. A fresh worktree skips the lookup to prevent fresh-base collisions.
+  - The loop is labeled `OuterLoop`. The extracted sub-methods signal termination with `loopBreak`, and a bare `break` inside the switch ladder exits the switch and not the loop.
+  - Triage continuation adoption may replace both worktree and review base, so the final context is sealed once before the first Build dispatch. Adoption is keyed to the actual claim, since triage claims items into `processing/cycle-N` mid-cycle.
+  - The post-scout re-plan fires once, after scout's handoff is recorded and before the next `selectNext`. A re-plan thus cannot widen the run set or bypass the spine gate.
+  - A deterministic gate that FAILed gets one bounded builder fix and a same-gate re-run. Nothing downstream is bypassed, and the same gate must pass with the audit and ship floors unchanged.
+  - Exhausting the iteration budget records an explicit abort naming the stalled phase, so the escape is diagnosable and not `FAILED_UNEXPLAINED`. It runs before `finalizeCycle`, so the recorded FAIL preserves the worktree for salvage.
+- **Phase advisor.**
+  - All advisor output is advisory.
+    - The pure `router.Route()` clamp re-validates it against the kernel floor (mandatory spine, TDD pin, ship needs a real audit).
+    - A hallucinated or malformed proposal thus cannot weaken the ship guarantee.
+    - Any failure returns an error and the caller degrades to the deterministic static path.
+  - `brain` is built once under a `sync.Once`. A bare nil-check is a read-check-write race for a `PhaseAdvisor` built as a literal and first used concurrently.
+    - A nil bridge stays nil, so the legacy "nil bridge" fail-safe survives.
+  - `wiredAdvisor` is the one construction site of the leaf (`TestPhaseAdvisor_OneConstructionSite`).
+    - `bridgeRequestOf` is the one projection of the leaf's request onto the bridge request.
+    - `ChainAttempt` marks each launch as one step of the advisor's own chain walk. A chain-walking bridge handle passes it through and does not walk it again.
+  - `WithAdvisorSignals` is construction-time DI. The composition root builds the Signal Center before the advisor in the same function.
+  - An empty `WithPersona` falls back to the legacy inline framing as a fail-safe.
+    - The CLI and model fallback is deep (opus), because composing a cycle and inventing phases is deep-reasoning work.
+    - The composition root normally overrides both from the router profile.
+  - `writeArtifactAtomically` writes through a temp file and a rename. A capture artifact is thus either absent or complete.
+    - The ledger's disk-read SHA equals the span's in-memory SHA.
+    - It is single-writer per workspace and kind per cycle, so the fixed `.tmp` suffix cannot collide.
+  - `benchedCLIsForRouting` sorts by family for a deterministic, prompt-prefix-cache-friendly prompt. CLI health is advice and never a planning prerequisite, so an unreadable store yields an empty list.
+  - The recon is advisory and fails open.
+    - `recentChangeCommits` bounds the git-log window.
+    - `reconGitTimeout` bounds the git subprocess, so a hung repo cannot stall plan composition.
+    - Duplicate paths are kept, because frequency is the churn signal.
+    - The git I/O lives in core and is injected into the leaf.
+  - The `Deprecated` test facades (`composePlanPrompt`, `sanitizeAdvisorTier`, `writeCatalog`, `mintConfigsFrom` and the rest) stay because ACS-named tests and the protected guard tests call them. Production goes through `Plan` and `RePlan`.
+- **Provenance bindings.**
+  - FAIL is bound. Without a binding, ship's lookup has nothing for the run and the FAIL verdict is invisible to the gate built to enforce it.
+    - SKIPPED stays excluded, since no audit ran and there is no artifact to bind.
+  - The phase-agnostic binding for user and inserted phases is dormant until `EVOLVE_PHASE_IO=enforce`. The default loop thus emits exactly the audit and build bindings it always did.
+  - `phaseRole` maps audit to `auditor` and build to `builder`, the strings ship's audit binding (`findLatestAudit`) and the `rt-001-ledger-role-completeness` red-team predicate require. It is total over all phases and pinned by `TestPhaseRole`.
+  - `bindingInputs` carries the project root, workspace and worktree explicitly. The typed phase output holds the wire result and not the paths the git probes need.
+    - `worktreeBase` is the correct operand for the verdict-cache fresh-base guard.
+    - The project root HEAD at audit time can diverge under fleet concurrency.
+  - `recordPhaseBinding` delegates audit and build to their specialized recorders unchanged, so their ledger bytes stay identical.
+    - The bodies are genuinely asymmetric. Only audit computes a worktree-tree SHA, reads its artifact fatally, derives the exit code from the verdict and projects into the verdict cache.
+    - The collapse is thus at the dispatch and role-naming layer and not a merged body.
+  - `recordAuditBinding` writes the entry that ship's audit binding requires. `tree_state_sha` is the sha256 of `git diff HEAD`, byte-identical to ship's `computeTreeStateSHA`. `git diff HEAD` exits 1 when differences exist, which is not an error, and only an exit above 1 is fatal. The recorder is best-effort: a failure WARNs, and ship then fails loudly on the missing binding and never ships unbound.
+  - The binding tree is the tree ship will commit from the builder-declared index, not the auditor's own `HEAD^{tree}`, which can never equal it. Nothing is committed (`write-tree` only).
+  - `worktreeContentSHA` is the single source of three values: the audit binding's `WorktreeTreeSHA`, the composition entries' `TreeStateSHA` and the ADR-0048 verdict-cache key. Every recorded, looked-up and verified value is thus computed identically.
+    - It returns an empty string when the worktree or workspace is empty or git fails.
+    - Callers degrade: ship falls back to the auditor's value and the cache does not record or match.
+    - An in-place worktree is the operator's tree, and a cycle never stages its index.
+  - `recordBuildBinding` exists because the orchestrator's per-phase entry has role `build`, the phase name, and not `builder`, the agent name.
+    - A cycle that goes through formal audit will otherwise false-FAIL provenance with "no role:builder entry".
+    - The binding mirrors the audit one and WARNs loudly without blocking the cycle.
+  - `recordGenericBinding` is reached only at `EVOLVE_PHASE_IO=enforce`, gated by `emitPhaseBindings`.
+- **Build worktree normalization.**
+  - `writeBuildDiffSummary` runs after the soft reset, gofmt and the refresh of the derived files, because each of them changes the diff. It writes the diff metrics and the `## Changes` table of `build-report.md` from `WorktreeBaseSHA` (`internal/builddiff`, [posthoc-schema.md](../posthoc-schema.md)). A failed derivation writes `absent` and a WARN line. A remediation round rewrites the report after the first build binding, so `maybeRemediate` binds the fixed build again (`TestRemediation_TheFixedBuildIsBoundAgainAfterTheHostRewritesItsReport`). Pinned by `TestWriteBuildDiffSummary_ANoOpCycleReportsZeroFilesFromItsBase`.
+  - `normalizeWorktreeToBase` soft-resets to the cycle base so a committing builder's work becomes pending again. The builder commits for crash safety, but the auditor and the audit binding inspect the pending diff, which a commit empties. It never aborts the cycle and is a no-op when HEAD already equals the base.
+  - A persisted base on the resume path can be stale after the operator rebased the worktree onto a moved main.
+    - A soft reset to a non-ancestor repoints the branch and stages the whole delta between histories as a spurious diff.
+    - It is thus skipped, and the manual recovery's "as-is" state stands.
+  - `normalizeBuildWorktree` is shared by `RunCycle` and `RunCycleFromPhase`. The soft reset runs only after Build. The gofmt normalization runs after every worktree phase, because tdd, build and test-amplification all author Go that the audit gofmt gate scans.
+  - An in-place worktree is the operator's tree: no soft reset, no `gofmt -w` and no projection regen.
+  - The derived-projection regen is build-only and gated on the flag registry (the single source of truth) actually changing, so non-flag cycles pay no `go run` cost.
+  - The covering-test corpus for test-amplification is derived after every worktree phase.
+    - A resume past build never sees `PhaseBuild` complete in this process.
+    - The phase then silently degrades to an unscoped whole-repo search.
+    - The derivation is a no-op once the corpus exists.
+  - The selfcheck runs after the regen so the tested tree matches what audit binds. When the build-floor reviewer is enforced, the same selfcheck already ran at the review seam, so the duplicate `go test` pass is skipped.
+  - `changedWorktreePaths` covers tracked changes against HEAD and untracked new files. A cycle that adds a file under a projection's source prefix is thus not missed.
+    - It splits on newlines and not `strings.Fields`, so a path with spaces stays one entry.
+    - A path that is not a git repo yields no paths and no error.
+  - `ChangedWorktreePaths` is a projection for `evolve phase verify build`, so the gate and the self-check judge the same diff. A second derivation in `internal/cli/phasecmd` can let them drift (ADR-0034).
+  - `normalizeBuildGofmt` applies `gofmt -w -s` before the audit gofmt gate. Formatting is deterministic work and must not depend on the LLM builder remembering it.
+    - It is scoped to the same module dir the audit gate scans (`codequality.ModuleDir`), so the two cannot disagree.
+    - The worktree is cut from CI-clean main, so only this cycle's files can be dirty.
+    - A gofmt failure WARNs and never aborts.
+- **Build self-check.**
+  - The self-check is best-effort and never aborts the cycle. It clears any prior `.evolve/build-selfcheck.json` first.
+    - The toolchain gate (`go/acs/regression/buildselfcheck`) reads that artifact at audit and hard-fails on it.
+    - Without the clear, a retry that fixes the build can see the previous run's failures and loop forever.
+    - The clear sits above the early return for a cycle with no changed Go packages.
+  - `realGoUnitTest` runs unit tests only, with no integration tag.
+    - It scrubs the subprocess env with `ipcenv.Scrub`, so the campaign's runtime flags do not flip env-sensitive tests. An inherited `EVOLVE_FLEET=1` can flip `internal/bridge`'s fleet-mode worktree guard.
+    - A bounded timeout keeps a wedged test from hanging the build phase.
+  - A changed path whose package directory no longer exists means the diff deleted the package, so nothing is left to test. This is checked on the filesystem and not by output text, so a present package keeps its real verdict.
+  - `goTestExcludedByBuildTags` separates a package whose files are all excluded by build tags from a real failure.
+    - Every cycle materializes a `//go:build`-gated acceptance package (`acs/cycleN`). An untagged `go test` of one prints "build constraints exclude all Go files".
+    - Flagging it will WARN every cycle and bury real signal.
+    - The `imports ` guard keeps the check narrow. When a transitive dependency is the excluded one, `go test` prints an `imports <dep>:` chain and the tested package genuinely failed.
+    - That case is still reported, as are compile errors and assertion failures.
+  - A tag-gated package is invisible to the default context, so the tagged runner runs an added package under the tags its files declare.
+  - `removeBuildSelfCheckArtifact` treats a missing file, the common case, as no error. A write error on the artifact is non-fatal because the WARN already surfaced it.
+- **Graduation check.**
+  - `buildGraduationCheck` flags a changed `go/internal/<pkg>` package that is new this cycle and absent from `go/.apicover-enforce`.
+    - A modified pre-existing package is the enforce ratchet's concern.
+    - A deleted or renamed-away package is not new. Flagging it makes graduation hygiene un-shippable.
+    - It fails open when the worktree is empty or the enforce file is unreadable, and for a package it cannot prove new. Audit stays the backstop.
+  - A test-only package has no exported production symbol, so the repo-wide apicover gate cannot fire on it. `packageHasProductionGoFiles` delegates to the shared predicate `ciparity.PackageDirHasProductionGoFiles`, so the two seams cannot disagree. The vacuous-obligation skip is announced, so a test-only mint that lands unenrolled shows in the cycle log and not at audit.
+  - The abort reason lands on the recorded phase outcome (`AbortReason`), unlike the WARN-only unit-test self-check.
+- **Test-suite constraints.**
+  - `TestMain` zeroes the retry-backoff sleep for the whole suite, saving about 250 seconds of wall clock across the full-cycle retry tests. Only two sequential backoff tests mutate it afterward, and the Go runner drains sequential tests before launching parallel ones, so it stays race-safe.
+  - The orchestrator test fakes stay local and do not move to `go/test/fixtures`. These white-box tests exercise unexported internals, and `fixtures` imports core, which creates an import cycle.
+  - `insertedLeakRunner` lives in the untagged `orchestrator_testfakes_test.go`. The untagged spine-gate test references it, and a definition behind `//go:build integration` does not compile there.
+  - `captureStderr` redirects the process-global `os.Stderr`, so callers must not be parallel.
+  - Real-repo fixtures follow production.
+    - The repo's `.gitignore` ignores `.evolve/*`. The orchestrator's own workspace writes never show in `git status`, so the clean-tree assertion trips only on the leak under test.
+    - The git identity lives in the repo and not in the helper's env. `RunCycle`'s own git children (the dossier-closeout commit) do not inherit it, and CI runners have no ambient identity.
+  - `initInsertedLeakRepo` commits one source file first, so the leaked path is a new untracked file, the shape the guard's untracked-only baseline must catch. The leak write uses `Fatalf` and not `Errorf`, because a half-executed write must abort at once or the test reports a spurious guard RED.
+  - The real-worktree provisioner's cleanup is a no-op on purpose. A shipped cycle's worktree must survive for the post-run `git diff HEAD`, and `t.TempDir` handles teardown. The runner executes synchronously on the test goroutine inside `RunCycle`, so a plain bool is race-free there.
+  - Binding-cache pins stage a tracked modification and not an untracked file.
+    - `worktreeContentSHA` stages with `git add -u`, so an untracked file keeps the base identity.
+    - That lets the FAIL-verdict pin pass vacuously through the fresh-base guard.
+    - The WARN-verdict positive control exists so that a red control marks the FAIL pin's no-cache assertion as untrustworthy.
+  - The staging-scope pins require that residue (an unrelated untracked file) never changes a worktree's identity. `ProbeEligible` reads that identity to decide if a verdict can be cached or reused.
+    - A declared new file must be retained.
+    - A tracked edit that was never staged must be captured.
+    - Otherwise the cheapest fixes (bind the base tree, stage nothing) look correct.
+  - The phase-input tests rely on `reflect.DeepEqual` against a zero literal, because `PhaseInput` seals channels behind unexported fields. That is valid because `assemblePhaseIO` returns before any `NewPhaseInput` call below enforce.
+  - The tier-elicitation tests read the shipped `agents/evolve-router.md` persona through `runtime.Caller`, so the path is cwd-independent and points at the worktree copy. The floor of two existing-phase examples is the anti-delete guard: deleting the persona's example, leaving only the Go-appended one, must not green the golden.
+  - A failing Planner under `RunCycle` emits no orchestrator code naming the plan, because the advisor reports its own fault. The verbatim `[orchestrator] WARN phase advisor Plan failed` line still prints.
+  - An unregistered signal code is rewritten to `SIGNALCENTER_UNREGISTERED_CODE` with the raw spelling under `fields.raw_code`.
+
+## Invariants
+
+- **The flow seats read their declared files (I-8, X8).** The plan judge, the retry adjudicator and the failure advisor resolve `routing-judge.json`, `failure-adjudication.json` and `failure-advice.json` through `phasecontract.FlowDecision.Resolve`. Each seat takes a Signal Center option (`WithPlanJudgeSignals`, `WithRetryAdjudicatorSignals`, `WithFailureAdvisorSignals`), and `cycleRun.reportProseFallbacks` emits each router-digest prose fallback once for each cycle. The guard `TestFlowCode_OnlyTheLegacySpanFileNamesLastBalancedSpan` keeps the stdout span in `advisor/span.go`. Matrix row N12 is green at `enforce`. Spec: [llm-isolation.md](../llm-isolation.md) §12.1.
+- **A cycle number is never reused.** `allocateCycle` mints the lease before any run artifact exists, and crashed runs burn their numbers (`TestAllocateCycleNumber_ConcurrentAllocatorsDistinct`, `TestAllocateCycleNumber_CrashBurnsNumber`).
+- **The cycle-end persist never rolls back the lease.** `persistCycleEndState` max-merges the lease and unions `FailedAt` and `CarryoverTodos` (`TestPersistCycleEndState_NeverRollsBackLease`, `TestMergeFailedRecords_UnionsDiskAndIncoming`, `TestMergeCarryoverTodos_DedupByID`).
+- **Storage without `StateUpdater` behaves exactly as before the lease existed.** Pinned by `TestOrchestratorAllocateCycle_LegacyStorageFallsBack` and `TestPersistCycleEndState_LegacyStorageFallsBack`.
+- **Deterministic evidence, then policy, then judgment.** The adjudicator chooses only among actions the envelope already allowed. It may be more conservative, never less, and it cannot overturn a floor halt. It is skipped when only one action is legal, so the deep tier is paid only where a real choice exists. A nil adjudicator (Null Object) still yields the policy default. Pinned by `TestDecideAfterAuditFail`, `TestDecideAfterAuditFail_AdjudicatorCannotOverturnTheFloor` and `TestDecideAfterAuditFail_NilAdjudicatorIsSafe`.
+- **`audit→tdd` and `audit→build` are decision-only edges.**
+  - They sit in the legality graph so `decideAfterAuditFail` can schedule them while `decisionOnlyEdge` blocks them from the routing advisor.
+  - Advisor-routed re-entry skips `consumeAuditRepairGrant`, leaves retries uncounted up to `defaultMaxPhaseIterations` (32), or overrides `audit→ship`.
+  - Pinned by `TestRouterCannotProposeTheAuditReentryEdges` and `TestAuditFailReentryEdgesAreLegal`.
+- **`audit→audit` is a decision-only edge too.** It is the second audit after a passed `audit_fix` patch. Only `auditFixRound` schedules it, and `decisionOnlyEdge` refuses it to the routing advisor. Pinned by `TestRouterCannotProposeTheAuditReentryEdges`.
+- **The adjudicator's reasoning reaches the operator.** `clampAdjudication` rejects an unjustified proposal because justification is the deliverable, and clamped proposals say so (`TestDecideAfterAuditFail_SurfacesTheAdjudicatorsReasoning`, `TestDecideAfterAuditFail_RecordsAClamp`).
+- **`bridgeRetryAdjudicator` returns nil on failure paths, while `FailureAdvisor` returns an error.**
+  - `clampAdjudication` turns nil into the policy default because the deterministic policy already fixed legal choices.
+  - `adjudicationWire` stays separate from `adjudication` so wire changes cannot alter internal vocabulary.
+  - `parseAdjudication` uses `lastBalancedSpan` rather than first-to-last braces so earlier objects do not break parsing.
+- **The repair reason is built from `auditRepairReasonPrefix`, never a literal.** `TestAuditRepairReasonPrefix_IsSingleSourced` reads `audit_fail_decision.go` as text, so even a comment in that file must not spell the quoted literal `"audit-repair: "`.
+- **Audit-round retirement ordering.**
+  - `supersedePreviousAuditRound` runs before the pre-phase state write so crashed rounds retire dead pre-written verdicts on resume.
+  - Round 0 retires nothing so pre-staged verdicts still work; existing archives are never overwritten, and rename errors remove stale files.
+  - Pinned by `TestSupersedePreviousAuditRound_AdvancesThePersistedDispatchCounter`, `TestResumedCrashedAudit_RetiresTheDeadAttemptsVerdict`, `TestRetireSupersededAuditArtifacts_RoundZeroHonorsPreStagedVerdict`, `TestRetireSupersededAuditArtifacts_NeverClobbersAnExistingArchive`, `TestAuditRedispatch_RetiresPreviousRoundVerdicts` and `TestResumedAuditRedispatch_RetiresPreviousRoundVerdicts`.
+- **The repair brief derives from persisted cycle state.**
+  - Live and resume paths seed the same brief using the dispatched phase (`next`) without mutating caller `ctxSnap` maps.
+  - `AuditRepairAttempts` is a monotonic counter, not an active flag (`TestSeedAuditRepairContext`, `TestSeedAuditRepairContext_DoesNotMutateCallerMap`, `TestAuditRepairBrief_SeededOnBothDispatchSurfaces`).
+- **The audit repair consults the convergence policy after each audit FAIL, in shadow first** ([convergence-policy.md](../convergence-policy.md) section 9). `consultAuditRepairConvergence` builds the judgments from `audit-report.md.round<k>` and the live report, calls `convergence.Decide` for loop `audit-repair`, and emits `CONVERGENCE_RUNG`. The adapter keys a finding by its title, because report ids restart each round. It never defers or files a finding.
+  - At the `shadow` stage the repair flow does not change. At the `enforce` stage only a `Stop` ends a repair that the retry envelope grants. A decision never lifts an envelope decline.
+  - The adapter passes no fixer, judge or headroom yet. The judge raise and the fresh-context fixer reach the replay test only.
+  - Pinned by `TestAuditRepairConvergence_ShadowRecordsTheRungAndLeavesTheFlowAlone`, `TestAuditRepairConvergence_EnforceStopEndsTheRepairTheEnvelopeWouldGrant` and `TestAuditRepairConvergence_EnforceNeverGrantsWhatTheEnvelopeDeclines`.
+- **A gate-derived failure class comes from orchestrator memory and never outranks the auditor or regrade.**
+  - `gateFailureBlock` reads only `CycleState.AuditFailReasons`; auditor blocks win, and regrade-only reasons stay apart from gate prefixes.
+  - Identical gate FAILs follow the `code-audit-fail` budget (default 2; third declines as spent); ADR-0126 §10 stops repeats earlier.
+  - Pinned by `TestAuditGateRemedies_EveryGateDeclaresARepairableClassAndARemediation`, `TestAuditGateFail_IdenticalGateFailsAreBoundedByTheEnvelopeBudget`, `TestAuditGateFail_BookkeepingConflictStillTakesTheRegrade` and `TestAuditGateFail_GateBesideBookkeepingEarnsNeitherRoute`.
+- **The bookkeeping regrade cannot be triggered or unbounded by an agent.** Eligibility reads `CycleState.AuditFailReasons`, orchestrator memory set at the `recordFloorVerdictFailure` chokepoint, never a workspace file. The once-per-cycle bound is `CycleState.BookkeepingRegradeAttempted`, consumed by the one primitive `consumeBookkeepingRegradeGrant` that both branch surfaces call. The regrade sits below the ADR-0072 floor and above the router. Pinned by `TestDecideAfterRetro_RegradeOncePerCycle`, `TestDecideAfterRetroRouted_RegradeNotRouterOverridable`, `TestDecideAfterRetro_FloorOutranksRegrade` and `TestRecordAndBranch_RegradeGrantConsumesSlotAndSchedulesAudit`.
+- **Unexplained digests never count as identical.** Distinct failures map to `|unknown|` or `Unexplained`, so the unexplained rule owns them; they still count toward consecutive streaks (`TestConsecutiveFailures_UnexplainedDigestsCountTowardTheStreak`).
+- **The streak is keyed by cycle number.** Several digests from one cycle collapse to one entry, so a cycle that repaired twice cannot trip the ceiling-3 streak by itself. The audit-repair loop depends on this. Pinned by `TestBlockerBreaker_RepairAttemptsWithinOneCycleCountOnce` and `TestConsecutiveFailures_DuplicateDigestsForOneCycleCountOnce`.
+- **The more specific rule names the halt.** `consecutive-failures` is evaluated last, so a guard-class or identical-fingerprint halt, whose reason carries an actionable repro hint, wins on overlap. Pinned by `TestConsecutiveFailures_GuardClassRuleWinsOnOverlap` and `TestConsecutiveFailures_IdenticalFingerprintRuleWinsOnOverlap`.
+- **An ack is scoped to one fingerprint.** It excludes that fingerprint from Rule B and breaks streaks so verification runs do not halt (`TestEvaluateBlockerBreaker_UnackedIdenticalFingerprintStillHalts`, `TestConsecutiveFailures_AckCannotMaskAnIndependentlyTrippingHalf`).
+- **Digest collection tolerates damage.** Missing or malformed `failure-digest.json` files are skipped so one corrupt artifact never disables the breaker (`TestCollectBatchFailureDigests_ScopesAndTolerates`).
+- **The consumption parser fails closed.** It needs the `fingerprint` token so paths like `docs/a|b|c.md` never match (`TestParseConsumptionFingerprint_IgnoresUnrelatedPipeDelimitedText`, `TestConsumePipelineDefectFingerprint_ErrorsWhenNoFingerprintFound`).
+- **Boot recovery never touches the loop's own state.** `.evolve/` and `knowledge-base/` churn is normal cycle activity and is never quarantined. `go/bin/evolve` is excluded twice: at classification, and again in the stash pathspec. Git may report a collapsed untracked parent directory (`go/`) that an exact-path exclusion cannot see. Because the same pass re-pins the ship binary, stashing it reverts to the old committed binary and reopens the SHA mismatch the re-pin heals. Pinned by `TestClassifyDirtyPaths_IgnoresLoopManaged`, `TestClassifyDirtyPaths_ExcludesShipBinary` and `TestQuarantineDirtyTree_LeavesStatusCleanAndPreservesContent`.
+- **The build floor fails open on its own plumbing.** Nil engines, missing worktrees, `go list` errors, coverage errors, or apicover plumbing errors WARN and approve; test failures never drop (`TestBuildFloorReviewer_ChecksErrorFailsOpen`, `TestBuildTagVisiblePackagesFailsOpen`).
+- **The floor diffs against the cycle base.** Builders commit work before review, so `HEAD` diffs read empty; missing bases fall back to `HEAD` plus untracked files (`TestDefaultBuildFloorChecks_SeesCommittedBuilderWork`).
+- **The protected-surface floor runs with rename detection off.** `git diff --name-only` with renames hides old protected paths; nil predicates fail open (`TestProtectedSurfaceFloorChecks_SeesARenameOutOfTheSurface`, `TestProtectedSurfaceFloorChecks_RefusesTheCycle1689Shape`).
+- **The repo-contract floor rejects only a named red.**
+  - `packOutcome.realRed` splits named test/build failures from unnamed toolchain exits.
+  - Named reds produce one floor line with failing tests, reproduction commands, and `floorFailureDiagnostic` tails.
+  - Unnamed non-zero exits WARN with error, deadline, and output tail without blocking; `repoContractFloorDeadline` (120 s) bounds the pack.
+  - The pack keeps `-timeout 20m` internally; green runs, missing worktrees, and `off` dials stay silent.
+  - Pinned by `TestRepoContractFloorChecks_ARawGitFixtureIsCorrectedAtBuildExitByTheRatchetsName`, `TestRepoContractFloorChecks_GreenOrAnUnnamedExitPassesTheHandoff`, `TestRepoContractFloorChecks_AnyNamedRedCorrectsTheBuild`, `TestRepoContractFloorChecks_RunsThePackUnderItsOwnDeadline` and `TestRepoContractFloorChecks_ADeadlineKillWarnsAndPassesTheHandoff`.
+  - Pinned also by `TestRepoContractFloorChecks_FollowsTheShipGatesDial`, `TestRepoContractFloorChecks_WithoutAProjectRootTheWorktreesPolicyDecides`, `TestRepoContractPack_ShipAndTheBuildFloorMakeOneDecision` and `TestRepoContractFloor_ARedPackCorrectsTheBuildAndNeverReachesTheAudit`.
+- **The apicover floor is diff-scoped.**
+  - Touched-file violations hard-fail while older package debt WARNs; a coverage profile prevents false-green exports.
+  - The coverage run takes `verifylock` and degrades to unserialized runs on lock contention instead of skipping.
+  - When it cannot take the lock, `ReviewInput.recordUnserializedFloor` writes `verify-single-flight-unavailable` (`TestScopedCoverFunc_ALostSingleFlightIsAnAbnormalEventNamingTheLockPath`, [internal-verifylock](internal-verifylock.md)).
+- **Packages with no Go files under the default tags are dropped before the selfcheck.** `go test` on one is a setup failure ("build constraints exclude all Go files"), not a test failure. This is the second line of defense; the first is that modern `acs` packages are not enrolled in `.apicover-enforce` (see its rationale block). Pinned by `TestBuildTagVisiblePackagesDropsACSPackages` and `TestAPICoverEnforceDoesNotEnrollModernACSPackages`.
+- **A failing package's diagnostic keeps the last 400 bytes.** `go test` writes its `--- FAIL` lines, panics and stack traces at the end, and this text is the whole story the next builder is handed. Complete output carries no elision marker, so the marker stays a trustworthy signal. Pinned by `TestBuildFloorSelfCheckFailures_KeepsTailDiagnostic`.
+- **`docsFloorWarn` is read as text by an ACS predicate.** `go/acs/cycle1151` counts the lines of that function's body (`acsassert.CountInGoFunc`, comments included) that contain `docsfloor.IsArchitectureClass(` or `docsfloor.LabelArchitecture(`, and requires exactly one labeler. A comment inside `docsFloorWarn` must never spell either call with its opening parenthesis.
+- **A menu phase must resolve a persona from `agents/<agent>.md`.** That is the only persona source the dispatch path reads for a disk-loaded spec (`prompts.Loader.Agent` is single-rooted; specrunner's inline `PromptBody` is mint-only). A phase-local `agent.md` is a scaffold for humans and does not count. Control-role detection uses the production inference (`RoleOrDefault`), never a private allowlist. Pinned by `TestRepoPhaseCatalog_MenuPhasesResolveAPersona`.
+- **A missing persona skips only a genuinely optional phase.** Mandatory phases, ship-floor phases (even one mis-marked Optional) and configured-mandatory phases still fail loudly, so the skip can never weaken ship ⇒ build ∧ audit ∧ tdd. The skip is ledgered under its own kind, `optional_missing_persona_skip`, never the infra key, and is learned deterministically without dispatching a retrospective agent. Pinned by the tests in `agent_doc_missing_test.go`.
+- **`catalog: "on-demand"` hides a phase from the SELECT menu without removing it.**
+  - The phase stays dispatchable by plan and mintable while listed in one declined-phase index line; unknown words fail catalog validation.
+  - Every render layer is pinned (`TestAdvisorPrompt_OnDemandPhaseLeavesTheMenuButStaysNamed`, `TestComposePlanPrompt_CarriesTheOnDemandIndex`, `TestBuildPlanPrompt_CarriesTheOnDemandIndex`, `TestAdvisorPlanInput_PopulatesOnDemandFromTheOrchestratorCatalog`, `TestRepoPhaseCatalog_CatalogWordIsKnown`, `TestKnownCatalogWord_RejectsTypos`).
+- **The shipped registry's activating fields agree with the literal kernel.** ADR-0058 made the kernel config-driven with a literal backstop so dropped fields cannot revert behavior silently. `builtinControlSpec` for the debugger must match the literal too (`TestRegistryActivatingFields_AgreeWithLiteralKernel`, `TestControlSeamActivatingFields_AgreeWithLiteralKernel`).
+- **`PhaseBoundaryCheckpointer` is package-global.** The checkpoint package sets it from `init()`, and core cannot import that package. Tests assign their own closure and must run sequentially instead of in parallel with other `RunCycle` tests.
+- **A removal claim is judged against the repository, and only claims can fail.**
+  - Missing-on-disk tracked files fail; untracked absent files, non-repos, escaping paths, and bad JSON pass or fail open.
+  - Claims failing on both axes report once with the worktree message (`TestRemovalClaimFailures*`, `TestDefaultBuildFloorChecks_IncludesRemovalClaimCheck`, `TestBuildFloorReviewer_RemovalClaimNotActuallyRemoved`).
+- **Only an `UPPER_SNAKE` token ending in `_PLACEHOLDER` is a slot**; prose, lowercase names and a missing report pass. Pinned by `TestPlaceholderTokenFailures_RefusesAnUnsubstitutedTemplateToken`, `TestPlaceholderTokenFailures_CleanReportAndProseAreNotTokens` and `TestDefaultBuildFloorChecks_IncludesThePlaceholderTokenCheck`.
+- **A token quoted inside a `## Correction N` section is exempt from the placeholder check; a bare token is not.** The correction prompt (`correctionRecord` in `retry_backoff.go`) makes the builder quote the finding it fixed, so the check used to reject the repaired report. A heading alone never hides a slot, and only a backtick span or a fenced block is skipped. The section opens at `## Correction <digits>`, titled forms included, and ends at the next `# ` or `## ` heading, while a `### ` subheading keeps it open. `## Corrections` and every later section are checked in full. Pinned by `TestPlaceholderTokenFailures_BareTokenUnderCorrectionHeadingFails`, `TestPlaceholderTokenFailures_QuotedTokenUnderCorrectionHeadingPasses`, `TestPlaceholderTokenFailures_SubheadingKeepsCorrectionSectionOpen`, `TestPlaceholderTokenFailures_H1EndsCorrectionSection` and `TestPlaceholderTokenFailures_TitledCorrectionHeadingsOpenASection`.
+- **A `# ` or `## ` heading closes a fence left open inside a correction section.** An unclosed fence therefore cannot exempt the sections after it. Pinned by `TestPlaceholderTokenFailures_UnclosedFenceInCorrectionEndsAtTheNextHeading` and `TestPlaceholderTokenFailures_FenceClosesAndBareTokenAfterItFails`.
+- **The persona budget check is a conjunction.** A touched persona doc alone never rejects, and a lane that touches no persona doc never runs the package. Pinned by `TestPersonaBudgetFailures` and `TestDefaultBuildFloorChecks_IncludesPersonaBudgetCheck`.
+- **Build-leak recovery preserves work and never widens the audit view.**
+  - Staging uses relocated paths only, never `git add -A`, which sweeps worktree leftovers into the audit diff.
+  - Tracked leaks relocate only when the worktree copy matches HEAD (`M ` staged case included); diverged worktrees win and discard main leaks.
+  - `.gitignore` discards build outputs and `go/evolve` is always discarded; `.evolve/` runtime state and nested worktrees skip, while deliverables relocate unless foreign-owned.
+  - Pre-phase operator dirt stays untouched; correction re-dispatches recover leaks before review (`TestRecoverBuildLeak_*`, `TestCorrectionRedispatch_RecoversLeakBeforeReview`).
+- **The carry-forward screen separates conflict from supersession.** A real conflict is `(false, nil)`, never an error; only a git failure errors. Supersession runs before the merge dry run, because a dry run of an already-absorbed change reads clean. A not-landable candidate is `FleetRebaseAlreadyLanded` only when the supersession screen says so, since calling a conflict landed drops overlapping work. Pinned by `TestCarryforwardCandidateLandable_ConflictIsFalseNotError`, `TestCarryforwardCandidateLandable_SupersededShortCircuitsBeforeMerge`, `TestCarryforwardCandidateLandable_PatchIdDuplicateSuperseded`, `TestClassifyFleetRebaseCandidate_ThreeWayVerdicts` and `TestClassifyFleetRebaseCandidate_GitInfraErrorIsError`.
+- **The composition fast paths can only narrow what ships.** A missing seam, patch-id drift, a red composed-tree gate, a reviewer error or a writer error falls back to the full re-audit. A RUNG 2 `compatible` verdict composes only when its resolution re-verifies by patch-id against the audited change, never on the reviewer's word. `Composes` is true only for `compatible`, so an unknown verdict fails closed. "Wired" means all three RUNG 0 closures are bound. Pinned by `TestOrchestrator_CompositionFastPathWired`, `TestScopedReviewVerdict_Composes`, `TestReverifyResolution_MatchAndReject`, the `TestIntersectingHunks_*` tests and `mergerung2_consolidation_test.go`.
+- **Carryover retirement and minting are conservative.**
+  - `RetireCarryoverTodos` removes committed ids and fingerprint twins in order without mutating input or matching blank ids.
+  - Defect todos inherit `ExpiresAt` or stay unstamped; cross-cycle re-mints collapse and refresh expiry; closeout merges memos, prescriptions, then triage retirements.
+  - Pinned by `TestRetireCarryoverTodos_*`, `TestApplyDefectsAsCarryoverTodos_StampsExpiryFromRecord`, `TestApplyDefectsAsCarryoverTodos_NoRecordExpiryLeavesTodoUnstamped`, `TestAdoptDefects_CrossCycleFingerprintDedupe`, `TestAdoptDefects_SuppressedRemintRefreshesExpiry`, `TestFinalizeCycle_CloseoutKeepsTheThreeStepOrder` and `TestFinalizeCycle_RetiresTriageDroppedCarryover`.
+- **Every carryover construction lives in `carryover_lifecycle.go`.** `TestCarryoverLifecycle_OneConstructionSite` scans non-test Go files for `carryover.New(`, `MergeWorkspaceCarryover(`, `MergeWorkspacePrescriptionCarryover(` and `ApplyDefectsAsCarryoverTodos(`.
+- **A console lease waives only matching paths.** Absent, malformed, or expired leases yield empty sets; checkout-local leases are ignored, and waivers warn (`TestReadConsoleLease_*`, `TestFilterRealLeaks_LeaseWaiverIsExactAndLoud`).
+- **A continuation binds only resumable, immutable work.**
+  - Snapshots commit to branch history and stamp manifests only when clean against main and scoped to non-empty lane ids.
+  - Unrelated scopes never adopt, and registry errors WARN without failing finalization.
+  - Pinned by `TestSnapshotPreservedWorktree_CommitsDirtAndUntracked`, `TestStampContinuationManifest_WritesGatedManifest`, `TestStampContinuationManifest_ConflictingWorkIsNotStamped`, `TestStampContinuationManifest_UnstampableWorkRegistersNothing`, `TestStampContinuationManifest_NoLaneScopeRegistersNothing`, `TestStampContinuationManifest_RegistersEveryLaneScopeID` and `TestRunCycle_UnrelatedLaneScopeDoesNotAdopt`.
+- **A rejected adoption sheds the pointer on the item.** After `releaseDeclinedBinding` deletes the registry entries, `shedDeclinedPointer` calls the injected `WithContinuationShedder` port, so the claimed item loses its `continuation` block in the same reject step. The core cannot import `inboxmover` (an import cycle), so `cmd/evolve` injects the port. A nil port sheds nothing, and a port fault is a WARN. Pinned by `TestRunCycle_ARejectedAdoptionLeavesNoContinuationOnTheItem` and `TestShedDeclinedPointer_AShedderFaultIsAWarning`.
+- **A fresh cycle settles the registry binding after the triage adoption.** `adoptAndSettleAfterTriage` calls the injected `WithBindingSettler` port when adoption returns no error. The port releases the binding or records it in the manifest, the same step as a lane resume. When the port records a binding, `settleBinding` seeds the disposition skeleton and serves the inherited findings to the builder.
+
+  A nil port settles nothing. The core cannot import `inboxmover`, so `cmd/evolve` injects the port. Pinned by `TestRunCycle_FreshCycleSettlesRegistryBindingAfterTriage` and `TestRunCycle_RecordedSettlementServesTheInheritedDebtToTheBuilder`.
+- **The abnormal epilogue stamps a continuation too.** It runs after the failure digest, so the manifest's `FindingsPath` names the `audit-fail-reason.json` reason artifact rather than the digest. Pinned by `TestAbnormalEpilogue_StampsContinuation` and `TestStampContinuationManifest_WritesGatedManifest`.
+- **The console adopts a continuation through the lane code** (`AdoptContinuationForConsole`, `continuation_console_adopt.go`, 2026-10-27).
+  - It takes one `ConsoleAdoptRequest`. The warnings of the findings go to the `Warn` writer of the caller, and a nil `Warn` discards them. The base-advance line of the lane code still goes to stderr. A relative worktree path is under the project root.
+  - It runs `validateContinuation`, adds the worktree on the branch `adopt/<item-id>` from the snapshot, and runs `advanceContinuationBase`.
+  - It writes `<worktree>.findings.md` from `readContinuationFindings` and `continuationRepairFirst`, outside the worktree, so the worktree stays clean.
+  - `validateContinuation` returns `ErrContinuationConflict` only for the Conflict verdict, so another failed check keeps its own cause. On that sentinel the console adds the conflicting files from `git merge-tree --name-only` (`snapshotConflicts`).
+  - A fault after the worktree add removes the worktree and deletes the branch (`undoConsoleWorktree`), so a second try does not meet a stale branch.
+  - Pinned by the `TestAdoptContinuationForConsole_*` tests and `TestUndoConsoleWorktree_NamesEachStepThatFails`.
+- **A failed base advance stops before Build.**
+  - Conflicting merges abort under `context.WithoutCancel` so cancellation never leaves half-merged work; rejected snapshots trigger no phase and lose no work.
+  - Pinned by `TestAdvanceContinuationBase_ConflictReturnsErrorAndAborts`, `TestAdvanceContinuationBase_NoOpWhenCurrent` and `TestRunCycle_ContinuationAdvanceFailureStopsBeforeBuild` (integration tag).
+- **Releasing a declined binding removes only the declined scopes.** A scope bound to a different ancestor survives. Pinned by `TestReleaseDeclinedBinding_RemovesMatchingScopesOnly`.
+- **An exhausted dispatch loop is an explained, cycle-level failure.**
+  - When the iteration bound ends the loop before `PhaseEnd`, it records a terminal abort naming the transition-table cycle.
+  - `cyclehealth.ClassifyOutcome` then reads `FAILED_EXPLAINED` and `RunCycle` returns no batch-fatal error (`TestRunCycle_TransitionCycleGuard_RecordsChokepointEscape`).
+- **A pre-handoff probe runs the cycle's floor list with the cycle's input.**
+  - `BuildHandoffFloorNames()` equals the probes' floor names, listing mounted floors; both probes run each floor once on `ReviewInputFor` of the bound cycle.
+  - Resumed legacy checkpoints review under the resumed cycle (`TestResumeBootstrap_LegacyCheckpointReviewsUnderTheResumedCycle`).
+  - Pinned by `TestOrchestrator_BuildHandoffFloorNames_ListsEveryFloorCheckTheReviewerRuns`, `TestBuildHandoffProbes_IterateTheCycleFloorsCheckList` and `TestBuildHandoffProbes_BothRunTheSeamFloorOnTheBoundCyclesInput`.
+- **`ChangedWorktreePaths` reports tracked and untracked changes and is empty for a clean repo or non-repo.** That makes the docs floor skip instead of inventing violations. Pinned by `TestChangedWorktreePaths_ExportedForCLIConsumers` and `TestChangedWorktreePaths_EmptyWorktreeIsEmpty`.
+- **A trailing `WithCatalogPublisher(nil)` never unwires an earlier publisher.** Pinned by `TestWithCatalogPublisher_TrailingNilDoesNotUnwireAnEarlierValidPublisher`. A nil catalog refresher writes no `catalog_refresh` ledger entry, because a refresher that never ran has no outcome to stamp. Pinned by `TestOrchestrator_CatalogRefresh_NilRefresherNoLedgerEntry`.
+- **Source readers of these files.**
+  - `go/acs/cycle1153` counts quoted `"build-report.md"` and `"audit-report.md"` literals in `readBuildReport`, comments included.
+  - `go/acs/cycle1152` requires `build_removal_check.go` to call `phasecontract.ArtifactName(` or `phasecontract.ArtifactFilename(`.
+  - `go/acs/cycle968` requires `ClassifyFleetRebaseCandidate` to mention `CarryforwardCandidateLandable`.
+  - `go/acs/cycle1159` counts non-test files outside `carryforward_filter.go` mentioning `ClassifyFleetRebaseCandidate` as callers, so comments elsewhere fake one.
+  - `go/acs/cycle1181` requires `carryforward_filter.go` to carry no `QUARANTINED-DEAD` marker.
+- **A bridge or phase error is cycle-level; only kernel-integrity invariants stay batch-fatal.**
+  - `RunCycle` wraps bridge exhaustion in `ErrCycleLevelFailure` (`Unwrap` preserves root causes), while phase-gate denials, broken ledgers, and lock contention stay unwrapped.
+  - The audit↔ship recovery loop allows one first try plus `maxRecoveryDepth` (2) re-audits (same bound for ship), and exhaustion is cycle-level too.
+  - Pinned by `TestErrCycleLevelFailure_WrapsCauseForErrorsIs`, `TestOrchestrator_BridgeExhaustion_CycleLevelFailure`, `TestOrchestrator_IntegrityBreach_StillBatchFatal` and `TestOrchestrator_RecoveryDepthBudget`.
+- **A salvage snapshot never commits the project root.** When the worktree resolves to the project root (including symlinks or relative paths), stamping refuses loudly. In-place work stays out of snapshots. Pinned by `TestStampContinuation_NeverSnapshotsTheProjectRoot`.
+- **A teardown-shaped abort fingerprint keeps its population membership.**
+  - `IsInfraTeardownError` causes mark `teardown=`, never `cause=`, and stay in Rule B.
+  - Systemic infra failures hitting several lanes must trip ADR-0072's ceiling; the marker clarifies the halt message without exempting it (`TestAbnormalEpilogue_TeardownMarkedAndTailKept`).
+- **`clearActiveWorktree` only unnames the worktree it just pruned.**
+  - It reads the state from storage, changes it and writes it back. It does not write back the `newCycleRun`-era snapshot.
+  - Teardown runs after the cycle saves phase progress in its `CycleState`, so writing an old snapshot deletes progress.
+  - The path guard makes it a no-op once the record changes.
+- **The cross-artifact invariant stack binds to the LANE worktree, never `projectRoot`.**
+  - In fleet mode a project-root snapshot names another lane's tree, so `finalizeCycle` runs `coherence.CheckCrossArtifactInvariants` over `cs.ActiveWorktree`.
+  - Findings stay advisory, change no verdict, raise no system failure, and record on every cycle to measure false-positive rates before blocking.
+  - Pinned by `TestFinalizeCycle_EmitsAdvisoryCrossArtifactInvariantsArtifact`, `TestFinalizeCycle_CrossArtifactViolationsNeverBlockTheCycle`, `TestFinalizeCycle_CrossArtifactBindsTheLaneWorktreeNotTheProjectRoot` and `TestFinalizeCycle_VerdictIncoherenceFloorSurvivesTheAdvisory`.
+- **The deliverable-kind digest degrades loud, defaults quiet.** A read failure or a `DigestDegraded` reason WARNs on stderr and keeps the conservative `code` kind; a clean absence (no report yet) is silent. A `.evolve/domain.json` that exists but fails to parse is reported and counts as absent, never a silent reclassification. Pinned by `TestDispatchSignals`, `TestDispatchSignals_DegradedDigestIsLoud` and `TestResolveDeliverableKind_DeclaredBeatsTheDomainDefaultWhichBeatsCode`.
+- **The worktree fence is one value from one projection** (ADR-0097; one value since 2026-10-21, inbox `worktree-fence-one-value`).
+  - `PhaseRequest.Fence` is a `*WorktreeFence`. A nil fence means that the phase writes source. A fence means read-only, except the paths in `Fence.Writable`. Thus a request cannot carry writable paths without a fence.
+  - `FenceFor(writesSource, writable)` is the one projection. `PhaseWritesSource(phase, catalog)` is the one rule: the builtin source writers, or a catalog spec with `writes_source`.
+  - The orchestrator calls `o.fenceFor(phase, cs)` in the live, resume and evaluate-batch requests, the out-of-band retro and a remediation fix. `ReauditCycle`, `evolve campaign`, `evolve phase --cycle` and `evolve compose --cycle` call `FenceFor`.
+  - The structure test `TestEveryPhaseRequestWithAWorktreeTakesTheFenceFromTheOneProjection` enumerates every `PhaseRequest` literal that sets a worktree. Each one must take `Fence` from `FenceFor` or `fenceFor`.
+  - The guard reads literals only. A later assignment to `Fence` is not scanned; today the only one is the remediation fix, which calls `fenceFor`. `evolve compose --cycle` runs several phases on one request, so the request is unfenced when any of them writes source.
+  - The wire carries both spellings of the fence: `worktree_fence` and the legacy keys `worktree_read_only` and `worktree_writable_paths`. A request decoded with only the legacy keys gets its fence back, so a phase binary on either side of the rename stays fenced.
+  - `ReauditCycle` runs its audit behind the read-only fence (`TestReauditCycle_TheAuditRunsBehindTheReadOnlyFence`).
+  - `PhaseRequest.WritesSource()` is true for a nil fence or for writable paths. The phase runner hands it to the skill-overlay resolver. `BridgeCompletion` asks only if a fence exists, so a conflict-resolving debugger gets no worktree-evidence contract.
+  - Pinned by `TestFenceFor_IsTheOneProjection`, `TestOutOfBandRetro_IsFencedLikeEveryReadOnlyPhase`, `TestOutOfBandRetro_AWritingRetroOfAFailedBuildIsHeldByTheFence`, `TestPhaseRequest_WritesSource_TheWorktreeFenceDecidesWhoWrites` and `TestDispatch_ReadOnlyPhasesAreFencedAndSourceWritersAreNot`.
+- **The spine gate blocks only a clean absence at enforce.** A degraded digest or a re-digest error is never treated as a clean absence, so it always fails open, even at enforce. A transient read fault must never false-block a real cycle. A config-waived anchor (removed from `cfg.Mandatory`) cannot block either. Pinned by `TestSpineGate_EnforceBlocksOnCleanAbsence`, `TestSpineGate_ShadowKeepsFailOpen`, `TestSpineGate_EnforceFailsOpenOnDegradedDigest`, `TestSpineGate_ConfigWaiverSkipsAnchor` and `TestDigest_DegradedVsAbsent`. The gate keys on its own `SpineFloor` dial, not `PhaseRecovery`, because `PhaseRecovery` is overloaded (bidirectional channel plus failure-adviser promotion) and stays at shadow.
+- **A preserved worktree keeps its `ActiveWorktree` path.** `evolve loop --resume` and `evolve cycle reset` reclaim preserved lanes by that path. Clearing it unconditionally trades a stale-path bug for orphaned audited work (`TestCycleRunTeardown_PreservedWorktreeKeepsActiveWorktree`, `TestCycleRunTeardown_ClearsActiveWorktreeAfterPrune`).
+- **The debugger gate consults the catalog, not a literal `current == PhaseDebugger` check.**
+  - A registry override to verdict branching disables the signal branch (no successor, no loopBreak on BLOCK); without one, the seam supplies signal.
+  - `sm.Next` stays on the literal debugger→end sentinel because the seam declares no verdict branches.
+  - Pinned by `TestSuccessorStrategy_Debugger`, `TestBuiltinControlSpec`, `TestRecordAndBranch_DebuggerGateIsStrategyKeyed`, `TestRecordAndBranch_DebuggerDegradesToSignalViaSeam` and `TestNext_DebuggerSeamDoesNotLeakIntoVerdictBranch`.
+
+- **A wall on a correction, a remediation re-run or a resumed review is a deferral; any other dispatch failure there is still a failure.** Pinned by `TestRunCycle_WalledCorrectionRedispatch_DefersLikeAFirstDispatch`, `TestRunCycle_WalledRemediationRerun_DefersLikeAFirstDispatch`, `TestReviewResumedDeliverable_WalledCorrection_ReturnsTheExhaustionSentinel`, `TestRunCycleFromPhase_WalledResumedCorrection_Defers` and `TestRunCycle_FailedCorrectionRedispatch_IsNotADeferral`.
+
+- **An explanation-review advisory raised on a PASS verdict rides the C1 phase-outcome record** ([ADR-0102](../adr/0102-explanation-review-reasoning-is-the-gate.md)).
+  - That persistence supports the feedback loop, while `internal/phases/audit` handles emitting the prefixed advisory on PASS (`TestRecordPhaseOutcome_AnAdvisoryOnAPassRidesTheRecord`).
+- **A missing `## Explanation Documentation` section in an audit report is a correction, not a terminal FAIL.**
+  - Deliverable-reviewer rejection re-dispatches the audit runner once with the reason as directive, matching other contract-rejection ladders (`TestAuditContractRejection_RedispatchesTheAuditorWithTheReason`).
+- **`enforceNext` skips must never rewrite `staticNext` to `PhaseEnd` when `cfg.Order` is empty.**
+  - Without `phase-registry.json`, `nextInOrder` returns `PhaseEnd` for absent phases and can stop cycles after `tdd`. Keeping `staticNext` avoids that (`TestEnforceNext_EmptyOrderSkipAdvance`).
+- **`decideAfterRetro` calls `failureadapter.Decide` with `Strict=false`.**
+  - Every non-Proceed `Decision` gates behind `if opts.Strict`, so `Decide` only returns `ActionProceed` from this call site.
+  - Setting `Strict=true` makes RETRY and BLOCK reachable, requiring new tests (`TestDecideAfterRetro`).
+- **`NewPhaseAdvisor`'s default identity is `claude-tmux`/`opus`, and empty overrides never blank it.**
+  - Model defaults to `opus` for deep cycle composition; the composition root overrides from the router profile plus `EVOLVE_ROUTER_CLI` and `EVOLVE_ROUTER_MODEL` (`TestPhaseAdvisorOptions`).
+- **A sealed FAIL always carries at least one reason.**
+  - `backfillFailReasons` fills `CycleResult.FailReasons` when empty so the breaker sees a real fingerprint.
+  - Priority: abort reasons, failing phases' error diagnostics, failing phase names with `phase-infra class`, or an unexplained marker (never null).
+  - Explained FAILs (audit/ship reasons present) and non-FAIL verdicts stay untouched.
+  - Pinned by `TestBackfillFailReasons_FromAbortReasons`, `TestBackfillFailReasons_UnexplainedMarkerNeverNull`, `TestBackfillFailReasons_NoOpWhenExplainedOrNotFAIL` and `TestBackfillFailReasons_PhaseOwnDiagnosticsNameTheReason`.
+- **`FailureAdvisor` is the deterministic-first, LLM-last tail for `CauseUnknown`** ([ADR-0044](../adr/0044-unified-phase-recovery-protocol.md)).
+  - Built like `PhaseAdvisor` (bridge-dispatched, strict-JSON-parsed), every failure (nil bridge, error, bad output, unknown cause, non-fatal) errors so callers escalate safely.
+  - `recovery.PromoteAdvice` promotes verdicts into the deterministic registry, avoiding hot-loop LLM calls.
+  - Prompts carry `# Usage evidence` from the last five records of `usage-evidence.ndjson` (framed untrusted, see [internal-usageevidence](internal-usageevidence.md)) before reading panes.
+  - Pinned by `TestFailureAdvisor_PromptCarriesTheUsageEvidenceRecordedForTheFailure`, `TestFailureAdvisor_ParsesCauseAndSignature`, `TestFailureAdvisor_EmptyCause_NonFatalSignal`, `TestFailureAdvisor_MalformedJSON_ReturnsError`, `TestFailureAdvisor_UnknownCause_ReturnsError`, `TestFailureAdvisor_NilBridge_FailSafe` and `TestFailureAdvisor_BridgeError_Propagates`.
+- **`readFailureDecision` is the fail-soft boundary for `failure-decision.json`** ([ADR-0072](../adr/0072-system-failure-policy-and-halt.md)).
+  - Absent, malformed, or invalid artifacts return `(nil, nil)` to fall back to `failureadapter`, avoiding garbled branches.
+  - Kept unexported to avoid apicover surface; it round-trips the retrospective persona schema (`agents/evolve-retrospective.md` tested by `C1002_005`).
+  - Pinned by `TestReadFailureDecision` and `TestFailureDecisionWiring`.
+- **The `FailureAdvisor` prompt is the one shipped LLM reader of raw pane text, framed through `panetrust.Frame`** ([ADR-0045](../adr/0045-corrective-interaction-protocol.md) I5). It adds an untrusted preamble, a neutralized fence, and redacted secrets (`TestFailureAdvisor_PromptCarriesUntrustedFraming`).
+- **`FailureDigest` deterministically builds a stable failure identity before retro so retro cannot invent one.**
+  - `AssembleFailureDigest` reads `audit-fail-reason.json` fail-soft: absent or invalid files degrade to `"unknown"` and write a digest; only write errors fail.
+  - Pre-class buckets match lowercased reason text against an ordered table, checking infra teardown before gate buckets.
+  - Pinned by `TestAssembler_PreClassBucketsFromRealArtifacts`, `TestAssembler_FingerprintComposition`, `TestAssembler_RecurrenceFromLedger`, `TestAssembler_MissingArtifactsDegradeToUnknown` and `TestAssembler_WritesDigestArtifact`.
+- **Fingerprint normalization strips only per-cycle tokens for one defect, keeping defect-distinguishing content.**
+  - It strips `narrative=<verdict>`, go-test decimal durations (keeping integer config like `-timeout 300s`), cycle paths, `"cycle N"`, and try denominators.
+  - Narrow anchors keep distinct defects separate.
+  - Pinned by `TestNormalizeReasonForFingerprint_CycleNumberedPathsFold`, `TestNormalizeReasonForFingerprint_AttemptDenominatorFolds`, `TestNormalizeReasonForFingerprint_DistinctDefectsStayDistinct`, `TestNormalizeReasonForFingerprint_ExistingPinsStayGreen` and `TestFailureDigest_DurationTokensNormalizeOut`.
+- **`verdictFailDistinguisher` layers by strength: defect identity first, task identity last.**
+  - A sentinel defect list counts only when the sentinel carries `failure.class`; classless sentinels fall back to report bullets.
+  - Task identity is weak (task retries hit new defects, and repeats belong to S5 quarantine), so it runs only without defects.
+  - Pinned by `TestVerdictFailDistinguisher_SentinelDefectsOutrankTaskIDs`, `TestVerdictFailDistinguisher_FallsBackTasksWhenNoDefects`, `TestVerdictFailDistinguisher_ClasslessSentinelFallsSoftToBullets` and `TestFailureDigest_SameTaskDistinctDefectsGetDistinctFingerprints`.
+- **`defectHead` truncates from the head, `causeHead` from the tail.**
+  - Error chains grow prefix-first (`"phase build: attempt N: bridge: <long path>: <root cause>"`), so keeping the tail preserves root causes.
+  - Defect lines carry their identity at the head (`TestAbnormalEpilogue_TeardownMarkedAndTailKept`).
+- **`ensureFailureDigest` is shared by both retro dispatch paths (`recordFailureLearning` error path and `cyclerun` verdict-FAIL path).**
+  - Wiring only one left verdict FAILs without digest or disposition. It is best-effort: nil ledgers yield recurrence 0 and write failures warn.
+  - Fallback reasons write `audit-fail-reason.json` only when floors wrote none, so floors always win.
+  - Agent-graded build-repair deaths digest their own failure; runner-downgraded repair deaths digest the gate record ([logic-first design §5.14](../logic-first-delivery-design.md)).
+  - Pinned by `TestEnsureFailureDigest_WritesDigestWithoutLedger`, `TestEnsureFailureDigest_Idempotent`, `TestEnsureFailureDigest_MissingWorkspaceNeverWritesToWorkingDirectory` and `TestRunCycle_AReauthorBuildThatDiesIsDigestedFromItsOwnFailure`.
+- **`buildFailureDossier` composes independent evidence instead of trusting only the recorded verdict.**
+  - It combines verdict-coherence signals, self-declared failure envelopes (surfaced even for task classes), and non-progress counters.
+  - `FloorCandidate` sets only for the two deterministic floor categories; structural system audit classes trigger it, while prose claims reach judgment.
+  - `SubstantiveError` matches `system_failure.go` by folding `cs.ShipFailReasons` into `"coherent"` so both sites agree (`TestFailureDossier`).
+- **The build's system class defers the item; it never halts the loop** (`builderSystemClassUnderGates`, `Orchestrator.failureDossier`, the cycle-1841 shape). The auditor wrote PASS and declared no failure block, so only deterministic gates forced the FAIL (a `verdict-conflict` record). The build writes `build-report.md`, so its word alone must not stop the batch ([ADR-0072](../adr/0072-system-failure-policy-and-halt.md), "a builder's system class defers, never halts").
+  - The claim counts only with orchestrator corroboration. At least one repair round ran. The last two audits of the run bound the same worktree tree (`auditedTreeUnchanged`, the auditor ledger rows). An unchanged tree means that the remedy round moved nothing.
+  - The build must hand off WARN or FAIL with a system-level class. The class is normalized to its policy category, for example `infrastructure-systemic` to `infra-systemic`, and it is recorded as `build_declared`. It never sets the floor candidate.
+  - `decideAfterAuditFail` then declines a further `code-audit-fail` round. Retro ends the cycle through the defer rule. `deferDecision` takes `build_declared` from orchestrator memory after the audit block and before `failure-decision.json`. The fix type is `pipeline-repair`. The closeout routes the item to wait on a console `pipeline-repair-cycle-<N>` item. A false claim thus costs one lane, not the batch.
+  - These shapes keep today's dossier and today's repair decision:
+    - a builder WARN with no class or with a task-level class;
+    - a FAIL narrative of the auditor;
+    - a claim before the remedy round, a PASS build or a changed tree.
+  - Pinned by `TestDecideAfterAuditFail_ABuildersSystemClassNeverHaltsTheLoop` (an unchanged skills-drift or gofmt reading), `TestDecideAfterAuditFail_AChangedAuditedTreeKeepsTheRepairRound`, `TestAuditedTreeUnchanged_ComparesTheLastTwoAuditsOfTheRun`, `TestFailureDossier_TodaysDossierHoldsWithoutTheShape`, `TestFailureDossier_ANonFloorSystemClassIsRecordedAndIsNoFloor` and `TestAuditDeclineDefers_APlantedReadOnlyDossierClaimingASystemClassDoesNotDefer`.
+- **A cycle's `FinalVerdict` is floor-gated: only an authoritative phase sets it directly once one exists.**
+  - `isAuthoritativePhase` covers the ship floor plus ship; `floorAlreadyCompleted` checks `cs.CompletedPhases` so resume shares the guard.
+  - Post-floor non-floor outcomes record in `CycleResult.VerdictsNotAdopted` instead of overwriting the floor verdict (`nonFloorExhaustionDegrade` degrades to SKIPPED+WARN).
+  - Pre-floor phase failures stay cycle-fatal (`TestNonFloorPhaseFailure_DoesNotOverrideFloorVerdict`, `TestNonFloorPhaseFailure_FailAudit_StaysFail`, `TestFloorPhaseFailure_RemainsCycleFatal`, `TestResumeNonFloorPhaseFailure_DoesNotOverrideFloorVerdict`, `TestContractExhaustion_NonFloorPhase_DegradesToSkippedWarn`).
+- **A floor phase's success-path FAIL feeds failure-learning through the same core as an error-path failure.**
+  - `floorVerdictError` joins error-severity diagnostics; `recordFailedApproachState` appends `FailedRecord`, dedupes P0 carryover, and stamps `LastCycleNumber`.
+  - `recordAndBranch` triggers only for the default floor on FAIL and persists directly (`TestFloorVerdictError_JoinsErrorSeverityDiagnostics`, `TestRecordFailedApproachState_RecordsFloorFailToStateAndCarryover`, `TestRecordFailedApproachState_DedupesCarryover`, `TestRecordAndBranch_AuditFAILRecordsFloorFailure`, `TestRecordAndBranch_AuditPASSDoesNotRecord`, `TestRecordAndBranch_NonAuthoritativePhaseFAILDoesNotRecord`).
+- **`adviseOnUnclassifiedFailure` is the ADR-0044 C3 escalate→advise→promote hook.**
+  - It runs only at `cfg.PhaseRecovery==enforce` on `ErrArtifactTimeout` aborts carrying a pane, checking the registry before consulting an LLM.
+  - Every failure path WARNs without changing control flow; validated advice promotes through `recovery.PromoteAdvice`.
+  - Pinned by `TestPhaseRecovery_ShadowDefault_NoCorrectiveAction`, `TestPhaseRecovery_Enforce_AdvisesAndPromotes`, `TestPhaseRecovery_Enforce_KnownPaneSkipsAdvisor` and `TestPhaseRecovery_Enforce_AdvisorErrorIsBestEffort`.
+- **The hook's deterministic-first short-circuit strips agent-authored content from the pane before matching the registry.**
+  - Matching raw panes misclassifies novel wedges quoting signatures in diff content.
+  - It calls the bridge's C2 stripper with an empty prompt (`TestC1123_AgentDiffQuotedSignatureStillReachesAdvisor`, `TestC1123_BareDiffPrefixedSignatureStillReachesAdvisor`, `TestC1123_RealChromeStillSkipsAdvisor`, `TestC1123_AnchoredSeedUnderDiffLineStillSkipsAdvisor`).
+- **The router's and epilogue's fallback fail-reason templates are the single source `isBoilerplateRouterReason` matches against** (`TestAgentGradedRouterReason_MatchesBoilerplateDetector`, `TestAssembleFailureDigest_BoilerplateOnlyReasonIsUnexplained`).
+- **An `AbortReason` is not proof a cycle died there.** Ship recovery records recovered transients, so `backfillFailReasons` emits both abort entries and failing-phase markers (`TestBackfillFailReasons_RecoveredAbortDoesNotMaskRealFailure`).
+- **`state.json`'s `failedApproaches` has two appenders with different Go types**: `FailedRecord` and `failurelog.Recorded`. A shape-parity test pins matching JSON keys (`TestFailedRecord_SupersetOfFailurelogRecordedShape`).
+- **A git rename/copy dirties both old and new paths in `git status --porcelain`.** `porcelainDirtySet` records both so renamed deliverables never evade the tree-diff guard (`TestDefaultGitDirtyPaths_RenameEmitsBothSides`).
+- **`gitCapture` returns stdout untrimmed and reports non-zero exits through exit code rather than error** (`TestGitCapture_RoutesThroughInjectedSeam`, `TestGitCapture_NonzeroExitReportedViaCode`).
+- **`recoverBuildLeak`'s per-status disposition for source-writer phases (tdd/build).**
+  - Untracked leaks relocate and stage; `go/evolve` and `go/bin/evolve` discard through `git checkout HEAD --`.
+  - Tracked edits relocate when the worktree stays at HEAD, else worktree wins; add/delete/rename leaks discard or abort.
+  - Unreadable `git status` degrades to true so the guard remains the backstop (`TestRecoverBuildLeak_*`).
+- **A lane's recovery never claims a main-tree path keyed to an owner it does not hold.**
+  - Live siblings or the mint registry keep foreign keyed paths in place (`TestRecoverBeforeReview_SiblingLaneEvalWrittenMidPhaseStaysInTheMainTree`).
+  - Own leaked evals and unowned source leaks relocate; live own leases still fail the guard (`TestRecoverBeforeReview_OwnLaneEvalLeakStillRelocates`, `TestRecoverBeforeReview_SourceLeakStillRelocatesBesideASibling`, `TestRecoverBeforeReview_SiblingEvalDuringScoutStaysForItsOwner`, `TestRecoverBeforeReview_RegisteredMintStaysInTheMainTree`, `TestRecoverBeforeReview_SiblingEditToACommittedEvalIsNotStolen`, `TestGuardChargesThisLanesOwnEvalWhileItsOwnLeaseIsLive`).
+  - Read-only phases discard rebuilt binaries; pinned by `TestMainTreeOwnership_*`, `TestLaneOwnership_*`, and `TestLiveSiblingsOf_ReadsOnlyLiveRunsOtherThanThisLane`.
+- **The scout's eval home is its workspace, and a main-tree copy of its own eval does not stay in the main tree.** Recovery moves it into the lane worktree before review (`TestRecoverBeforeReview_ScoutsOwnMainTreeEvalCopyLeavesTheMainTree`, `TestGuardIgnoresScoutEvalMaterialization`).
+- **A phase's recovery never claims what was dirty when the phase started**, on fresh and resume paths (`TestRunCycle_PhaseBaselineExcludesASiblingWriteBeforeThePhase`, `TestRunCycleFromPhase_PhaseBaselineExcludesASiblingWriteBeforeThePhase`, `TestMaybeRemediate_FixDispatchBaselineExcludesASiblingWriteDuringTheGate`).
+- **`evolveDeliverablePrefixes` marks `.evolve/` subpaths that are repo deliverables** (`evals/`, `phases/`, `commit-prefix-scope.json`). Runtime state and operator files (`.evolve/profiles/`, `.evolve/policy.json`) never relocate (`TestRecoverBuildLeak_SkipsEvolveRuntimeStateAndNestedWorktreeDir`, `TestRecoverBuildLeak_SkipsNestedEvolveRuntimeState`).
+- **`preserveOnVerdict` keeps a normally-completed cycle's worktree when `FinalVerdict` is FAIL.** PASS, `SHIPPED_VIA_BUILD`, and `SKIPPED_UNKNOWN` cycles prune normally (`TestPreserveOnVerdict`).
+- **`LeakRecoverablePhase` and `WorktreePhase` are deliberately separate predicates.** `WorktreePhase` gates write permission for the role gate. It holds for the source writers of `phasecontract.SourceWriterPhases`. `LeakRecoverablePhase` holds for every phase that runs with an active cycle worktree: triage, audit, scout, tdd, build and `bug-reproduction`. Thus leak recovery reaches all of them without a wider write permission, and `bug-reproduction` is in both sets since 2026-10-20. Pinned by `TestLeakRecoverablePhase_CoversAllWorktreePhases`, `TestLeakRecoverablePhase_ExcludesPhasesWithoutAnActiveWorktree` and `TestWorktreePhase_UnchangedByRecoveryDecoupling`.
+- **Every correction-ladder rung emits one `gate.corrected` INFO signal** (`CodeGateCorrection`) on fresh and resume paths, naming ordinal, budget, rung, and CLI escalation (`TestReviewWithCorrections_EmitsGateCorrectedPerRedispatch`, `TestReviewWithCorrections_EscalatedRedispatchSaysSo`, `TestResumeReviewGate_EmitsGateCorrectedOnTheResumeRoot`).
+- **`Next`'s verdict branch resolves through catalog `OnPass`/`OnFail` before the literal switch** (ADR-0058). Bad targets fail with `ErrTransitionInvalid`; missing catalogs fall back to the literal table (`TestTransitionKernelOracle_Next`, `TestNext_AuditVerdictBranchFromSpec`, `TestNext_AuditDegradesToLiteralWhenCatalogUnset`, `TestWiredStateMachine_ReproducesAuditOracle`, `TestNext_UnresolvableTargetErrorsLoudly`).
+- **`gateSatisfied`'s artifact-floor thresholds are config-driven** (ADR-0060). Catalog `verdict_in` sets choose passing verdicts; absent handoffs never satisfy, and missing catalogs keep literal thresholds (`TestGateSatisfied_ConfigThresholds`, `TestGateSatisfied_DegradesToLiteral`).
+- **Every `agent_subprocess` ledger writer must stamp `run_id`, enforced by a closed-set source scan.**
+  - Ship and composition reject auditor rows without `run_id`; `agentSubprocessWriters` lists all allowed writers, and `centrallyStamped` self-prunes.
+  - Line-level scans require `core.RunIDFromWorkspace` calls alongside behavioral tests (`subagent/runid_stamp_test.go`, `cyclesimulator/runid_stamp_test.go`, `core/phase_bindings_fail_verdict_test.go`).
+  - Pinned by `TestAgentSubprocessWriters_AllStampRunID` and `TestAgentSubprocessWriters_SetIsClosed`.
+- **`LedgerEntry.Source` attributes skipped phases (`psmas`, `router`, `content`).** `recordRoutingDecision` stamps `Source:"router"` on `phase_skipped` rows, and `omitempty` keeps old hashes stable (`TestLedgerEntrySource_*`).
+- **The debugger of a fleet-rebase conflict may write exactly the conflicted paths.** `rebaseWithDerivedRegen` returns the non-derived paths it met in conflict. Derived projections are regenerated, never handed on.
+  - `rebaseRecordingConflicts` is the one writer of `CycleState.ShipRecoveryConflicts`. The ship latch clears it with `ShipRecoveryCode`.
+  - `worktreeWritablePaths` hands the paths to the debugger alone, and only while the recovery is a fleet rebase. `fenceFor` puts them in `Fence.Writable`.
+  - `unmergedRebasePaths` reads with `-z`, so a conflicted path is the raw path that the fence compares, never git's quoted form. Pinned by `TestRebaseCycleBranchOntoMain_NamesAConflictedFileAsTheFenceSeesIt` (integration tier).
+  - Pinned also by `TestRebaseWithDerivedRegen_NamesEveryNonDerivedConflictAndNoDerivedOne`, `TestRebaseRecordingConflicts_TheCycleRemembersWhatItsDebuggerMayResolve` (integration tier), `TestLatchShippedState_ForgetsTheConflictsOfTheRecoveryThatLanded`, `TestWorktreeWritablePaths_OnlyTheDebuggerOfAFleetRebaseMayWriteItsConflicts`, `TestResumePath_TheDebuggerOfAFleetRebaseMayWriteItsConflicts` and `TestRecoverFromShipError_TheFenceKeepsTheDebuggersResolutionOfTheConflictedFile`.
+- **The carry compares the base the audited worktree stood on, never main's HEAD at audit time.**
+  - `recordAuditBinding` writes `CycleState.WorktreeBaseSHA`; `carriedAudit` reads `auditledger.Entry.AuditedBase` and declines rows without a base.
+  - Pinned by `TestRouteRebasedExplanation_AMainThatMovedBeforeTheAuditStillCarries`, `TestCarriedAudit_ARowNamingNoBaseNeverCarriesEvenOnAnEmptyBase`, `TestEmitPhaseBindings_TheAuditRowNamesTheBaseTheAuditedWorktreeStoodOn` and `TestEntry_AuditedBasePrefersTheWorktreeBaseAndFallsBackToTheHead`.
+- **Every `LedgerEntry` field survives the JSON round trip.** `UnmarshalJSON` copies every `ledgerEntryWire` field by hand (`TestLedgerEntry_EveryFieldSurvivesTheLedgerRoundTrip`).
+- **Null `cycle` values read as absent, and numeric `cycle` values fit int32 bounds.** History holds `"cycle":null` rows, and int32 keeps 32-bit and 64-bit builds equal (`TestLedgerEntry_NullCycleAbsorbed`, `TestLedgerEntry_Unmarshal_*`).
+- **The auditor row's exit code is the host's disposition, never the report's.** `auditBindingExitCode` maps PASS to 0, WARN to 1, and FAIL to 2 (`TestEmitPhaseBindings_AuditFAIL_RecordsBinding_NoCachePut`, `TestEmitPhaseBindings_AuditBuild_CorrectMapping`).
+- **The legality graph is config-driven and validated at load as a hard gate.**
+  - `legalGraphFrom(config.LegalSuccessors)` builds the graph; `ValidateSafetyInvariants` rejects graphs stranding ship, and `NewOrchestrator` returns `ErrUnsafeConfig`.
+  - Pinned by `TestLegalGraph_ConfigMatchesLiteral`, `TestWithLegalGraph_EmptyDegradesToLiteral`, `TestValidateSafetyInvariants_ConfigGraphStrandsShip` and `TestOrchestrator_UnsafeLegalGraphFailsClosed`.
+- **The lost-landing floor's verdict is WARN, chosen deliberately over PASS or FAIL.**
+  - Audited builds are not broken, while WARN excludes cycles from `IsShippingVerdict` without distorting quality metrics.
+  - Detection keys on shipping claims with `ship-error.json` and no `ship-binding.json`, ignoring git HEAD movement in fleet mode.
+  - Empty workspace paths fail closed without reading CWD, and the signal never halts the batch.
+  - Pinned by `TestDetectLostLanding_*`, `TestLostLandingVerdict_IsLegalAndNotShipping`, `TestFinalizeCycle_LostLandingDowngradesTheVerdictAndRecordsTheSignal` and `TestFinalizeCycle_LandedCycleIsUnchanged`.
+- **`mandatoryAnchorsFor` derives the spine-anchor order from config (`cfg.Order` ∩ `cfg.Mandatory`).**
+  - Empty orders keep the canonical order; `SpineSatisfiedUpTo` walks anchor indices so non-evaluator anchors cannot weaken ship floors.
+  - Pinned by `TestMandatoryAnchorsFor_*`, `TestSpineSatisfiedUpTo_NonAnchorIsUnconstrained` and `TestSpineSatisfiedUpTo_TriageMandatoryDoesNotWeakenFloor`.
+- **`recordJudgmentLesson` yields when its phase is authoritative.**
+  - Authoritative phases already record `FailedRecord`, preventing P1 todos from shadowing halts.
+  - Lessons file at P1 with `IntentRejected` TTL and persist immediately (`TestJudgmentLesson_*`).
+- **A judgment lesson dedupes by todo id across re-dispatch within a cycle.** Both fresh and resumed paths call `recordJudgmentLesson` beside `recordFloorVerdictFailure` (`TestJudgmentLesson_DedupedByID`, `TestJudgmentLesson_WiredInLockstepWithFloorRecorder`).
+- **Every catalog phase that declares `classify.verdict_from_sentinel` must be in `judgmentTeachingPhases`.** This applies at declaration time to all git-tracked catalog phases (`TestJudgmentTeachingPhases_CoverEveryPhaseThatCanStateItsOwnVerdict`).
+- **Every dispatched phase runs with cwd=worktree; `worktreePhase` gates the WRITE axis only.** Read-only checks inspect pending worktree files while write gates stay scoped to source writers (`TestCB1_EveryDispatchedPhaseCarriesWorktree`, `TestWorktreePhase_WriteAxisIsSourceWritersOnly`).
+- **The advisor sees CLI health before it plans.** `benchedCLIsForRouting` projects active cli-health benches into `RouteInput` so planners skip quota-walled families (`TestBenchedCLIsForRouting_ProjectsActiveSorted`).
+- **The recursion-guard denylist covers `router`, `evolve-router`, `advisor`, and `failure-advisor` (case-insensitive).** Reserved mint names drop with a reason (`TestMintConfigsFrom_RejectsAdvisorRoleMint`).
+- **The advisor's bridge launch must carry the cycle's git worktree.** `RouteInput.ActiveWorktree` flows from `cs.ActiveWorktree` so tmux drivers under `EVOLVE_FLEET=1` never fail (`TestAdvisorLaunch_ThreadsActiveWorktree`, `TestAdvisorPlanInput_ThreadsActiveWorktree`).
+- **The Plan prompt instructs the agent to write the absolute `routing-plan.json` path.** Under claude-tmux, REPL cwd varies, so the prompt path must match `advisorLaunch`'s `ArtifactPath` (`TestPhaseAdvisor_PlanPromptUsesAbsoluteArtifactPath`).
+- **`sanitizeAdvisorTier` accepts only `fast`, `balanced`, `deep`, or `top`.** Legacy model names are rejected (`TestSanitizeAdvisorTier`, `TestSanitizeAdvisorTier_RejectsHighAndRawModel`).
+- **A regular file at the workspace path is treated as nothing to archive.** `archivePollutedWorkspace` leaves non-directories as no-ops (`TestArchivePollutedWorkspace_NotADirReturnsNoOp`).
+- **An unrecoverable ship failure preserves the worktree; a recovered ship cleans it up as normal.** Integrity aborts keep audited diffs while recovered ships prune normally (`TestOrchestrator_ShipFailureAborts_PreservesWorktree`, `TestOrchestrator_ShipRecoversThenSucceeds_CleansWorktree`).
+- **`model_routing=auto` is the only mode projecting `{cli,tier}` onto `PhaseRequest`.** `advisory` and `static` persist `phase-plan.json` without modifying dispatch (`TestModelRouting_AutoApplies`, `TestModelRouting_AdvisoryLogsNotApplies`, `TestModelRouting_StaticIsNoop`).
+- **An advisor outage degrades model routing to the static per-phase profile instead of aborting.** Dispatch proceeds with empty CLI/tier overlays (`TestModelRouting_AutoDegradesToProfileStatic`).
+- **The two `model_routing_*` wire fields on `PhaseRequest` are `omitempty`** so zero-value requests keep existing JSON bytes.
+- **Missing mandatory-phase handoffs record `spine-unsatisfied-warn` at Enforce without blocking.** Pinned by `TestOrchestrator_Enforce_SpineUnsatisfied_WarnsButProceeds`.
+- **Phase-timing entries capture `started_at`/`ended_at` by bracketing dispatch.** Pinned by `TestPhaseTiming_EndStrictlyAfterStart_AdvancingClock`.
+- **The `--resume` path (`RunCycleFromPhase`) stamps `started_at` too.** Pinned by `TestPhaseTiming_ResumeStampsStart`.
+- **The upfront-plan `RouteInput` passes `IntentRequired` to `ClampPlanToFloorWith`**, preserving `EVOLVE_REQUIRE_INTENT=1` (`TestOrchestrator_ThreadsIntentRequiredToPlannerInput`).
+- **The tree-diff guard snapshots every dispatched phase, not only worktree-gated ones.** Non-worktree leaks still trigger the guard outside `isLegitimateMainTreePath` (`TestGuardCatchesInsertedPhaseLeak`, `TestGuardIgnoresLegitimateWorkspaceWrite`, `TestIsLegitimateMainTreePath`).
+- **The guard and `recoverBuildLeak` share one legitimacy vocabulary for worktree-phase writes.** Pinned by `TestGuardIgnoresOrchestratorSelfWrite_WorktreePhase`.
+- **A worktree phase cannot smuggle a deliverable out by rename.** Even when the new path looks legitimate, the old path keeps the guard armed (`TestGuardCatchesDeliverableRenameSmuggle_WorktreePhase`).
+- **Inserted/minted-phase leak coverage exercises the end-to-end seam** (`parsePhasePlan` → `ClampPlanToFloorWith` → `registerMintedPhases` → dispatch → guard; `TestInsertedPhaseMainTreeLeakRecovers`, `TestInsertedPhaseWorktreeWriteIsClean`).
+- **An unregistered phase skips with a WARN only when genuinely Optional.** Mandatory missing runners still fail as wiring bugs (`TestRunCycle_UnregisteredOptionalPhase_SkippedLoudly`, `TestRunCycle_UnregisteredMandatoryPhase_StillFatal`).
+- **No phase dispatch path runs cwd=main-tree, and abnormal aborts preserve worktrees.** `RunCycle`, `RunCycleFromPhase`, and out-of-band retro all enforce this (`TestCB1_ResumePathCarriesWorktree`, `TestCB1_FailureLearningRetroCarriesWorktree`, `TestAbortCleanupPreservesWorktreeDiff`).
+- **The orchestrator splices `phase-complete` checkpoints into `.evolve/cycle-state.json` after each phase.** Failed phases stay out of `completedPhases` (`TestOrchestrator_PhaseBoundaryCheckpoint`, `TestOrchestrator_FailedPhase_NoSuccessCheckpoint`).
+- **A review-gate rejection sets `abort_reason` without rewriting agent verdicts.** Exhausted retries synthesize FAIL (`TestPhaseOutcome_AbortPaths_AlwaysRecordTimingAndUsage`, `TestPhaseOutcome_NeverInventsPass`).
+- **A cycle's outcome label comes only from its own ship latch, never external HEAD movement.** Own ship wins over retro advisories (`TestFinalizeOutcome_SkippedWithoutOwnShip_NeverShippedViaBuild`, `TestFinalizeOutcome_OwnShipTrumpsAdvisory`).
+- **The ship latch (`CycleState.Shipped`) is written when ship PASSes and survives pause/resume.** `completeCycle` forwards it to `finalizeCycle` (`TestRunCycle_ShipPassPersistsTheShipLatch`, `TestResumeLifecycle_ShipPassPersistsTheShipLatch`, `TestCompleteCycle_ForwardsTheShipLatchToTheOutcomeLabel`, `TestResumeLifecycle_PostShipSkippedVerdictReadsTheCheckpointLatch`, `TestRunCycle_EmptyTriageCommitmentSurvivesSiblingLanding`).
+- **A failed phase's structured failure block flows verbatim into deterministic retro and lesson YAML.** Synthesized summaries run only when self-reporting is absent (`TestRecordFailureLearning_StructuredBlockFlowsIntoArtifacts`).
+- **An OPTIONAL phase exhausting retries on an infra error degrades to WARN and advances.** MANDATORY phases and non-infra failures stay cycle-fatal (`TestOptionalPhaseInfraTimeoutSkipsAndCycleShips`, `TestMandatoryPhaseInfraTimeoutStaysCycleFatal`, `TestOptionalPhaseNonInfraErrorStaysCycleFatal`).
+- **The static `nextInOrder` fallback never runs a phase vetoed by `Run: false`.** Even after `enforceNext` declines a jump, vetoes hold (`TestOrchestrator_AdvisoryPlanVetoSurvivesSpineDecline`).
+- **The router runs under an observer like every phase.** `observedPlan` and `observedRePlan` (`router_observer.go`) start the observer under `routerAgentLabel` and watch `router-pane-watch.json` (`TestRouterObserver_InitialPlanRunsUnderARouterObserver`, `TestRouterObserver_PostScoutRePlanRunsUnderARouterObserver`).
+- **`WithObserver(nil)` keeps `noopObserver` instead of assigning nil.** Pinned by `TestOrchestrator_WithNilObserver_FallsBackToNoop`.
+- **Build explanation sealing waits for host-side normalization.** Audit sees gofmt-normalized Build output (`TestOrchestrator_NormalizesBuildBeforeSealingExplanationForFirstAudit`).
+- **`CycleRequest.Env` propagates to every `PhaseRequest.Env`** so phases read `EVOLVE_CLI` and `EVOLVE_*_MODEL` (`TestOrchestrator_CycleEnv_PropagatesToEveryPhase`).
+- **`CycleState.IntentRequired` persists** for resume and classifier checks (`TestOrchestrator_IntentGate_DefaultRunsScoutFirst`, `TestOrchestrator_IntentGate_PhaseEnableRunsIntentFirst`).
+- **Intent-required resolution precedence is Context over Env**: `Context["intent_required"]` overrides the environment knob.
+- **`PlanJudge` is not a routing brain and fails open by signature.**
+  - It uses `judge` on the fast tier (`claude-tmux`/`haiku`), returning `Score=-1` on missing bridges, errors, or bad output without aborting.
+  - Pinned by `TestRouteQualityJudge_RecursionGuarded`, `TestRouteQualityJudge_ScoresPlanAgainstGoal` and `TestRouteQualityJudge_FailOpenToMinusOne`.
+- **`phaseRole`'s audit/build mappings (`audit`→`auditor`, `build`→`builder`) are load-bearing strings.** Other phases map to themselves (`TestPhaseRole`).
+- **`PhaseRequest` and `PhaseResponse` round-trip through `encoding/json` exactly.** Pinned by `TestPhaseRequest_JSONRoundTrip`.
+- **`VerdictPASS`, `VerdictFAIL`, `VerdictWARN`, and `VerdictSKIPPED` are the only allowed verdict strings.** Pinned by `TestVerdict_Recognised`.
+- **The phase-timing dossier and durable log project one composed record.** `flushPhaseTimings` appends resumed segments exactly once without deduplicating repeated dispatches (`TestFlushPhaseTimings_*`).
+- **The phase-timing recorder is a lazy Null Object until a Signal Center is wired.** Bare literals get one lazily, while `NewOrchestrator` wires eagerly and sees late `WithSignalCenter` calls (`TestRecorder_*`).
+- **`phase-timing.json` has one writer: `cycleRun.flushPhaseTimings`.** `TestPhaseTimings_SingleWriter` scans non-test Go files outside `internal/core/outcome/` for extra callers of `WritePhaseTimings`.
+- **`comparePhaseIOShadow` re-derives expected values directly from `router.RoutingSignals`.** It checks every `HandoffsFromSignals` field (`TestComparePhaseIOShadow_CoversAllProjectedFields`).
+- **Each phase's shadow-equivalence test pins its exact legacy `Context` keys** (`phaseio_shadow_test.go`), testing `assembleCycleInputs` and `assembleErrorContext` directly.
+- **`compareCycleInputsShadow` applies `phaseio.CapField` bounds to legacy values** so over-cap strings never raise false mismatches (`TestCompareCycleInputsShadow_*`).
+- **The per-cycle phase-output survey lives in `internal/core`.** `RunCycle` and `RunCycleFromPhase` both emit `EventPhaseOutputsSurveyed` through `internal/phaseoutputs`, taking the last event per cycle (`TestRunCycle_EmitsPhaseOutputsSurveyToUnifiedStream`, `TestRunCycleFromPhase_EmitsPhaseOutputsSurvey`).
+- **`IsShippingVerdict` is the one definition of shipping verdicts.**
+  - `shippedOutcome` requires a moved HEAD and notifies `ThroughputRecorder` (`WithThroughputRecorder`), avoiding duplicate cycles through `hasThroughputCycle`.
+  - Pinned by `TestShippedOutcome`, `TestThroughputRecorderWired_Probe`, `TestIsShippingVerdict_WholeOutcomeVocabulary` and `TestIsShippingVerdict_IsTheOneDefinitionShippedOutcomeUses`.
+- **`State` and `CycleState` sub-records alias `cyclestate` leaf DTOs** (`ports.go`), keeping JSON shapes owned by the leaf without breaking callers.
+- **`BridgeRequest.Skills` and `SystemPrompt` share one producer→adapter split.** Config resolves policy while the bridge adapter injects content into prompts.
+- **A legacy string-`cycle` `LedgerEntry` normalizes to `cycle:0` plus `cycle_label` on re-marshal.** Pinned by `TestLedgerEntry_RoundTrip_StringCycle_NormalizesToLabel`.
+- **`repinShipSHAAfterBuild` re-pins `expected_ship_sha` after successful builds** through `phaseintegrity.RepinIfDrifted` when provenance verifies, skipping unverified changes and absent binaries (`TestBootRecovery_*`).
+- **`MergeWorkspacePrescriptionCarryover` merges OPEN `"PRESCRIPTION: "` rows into `state.CarryoverTodos` at `finalizeCycle`** regardless of continuation binding (`TestRunCycle_MergesPrescriptionCarryoverIntoState`).
+- **The all-families-quota-exhausted short-circuit runs before `recordFailedApproachState`.**
+  - It leaves phase state, `FailedAt`, and P0 carryover untouched while matching `ErrAllFamiliesExhausted` with `errors.Is`; ship walls still feed `ShipFailReasons`.
+  - Pinned by `TestRunCycle_AllFamiliesExhausted_*`, `TestRunCycle_NonQuotaDispatchFailure_StillDispatchesRetroOnce`, `TestRecordFailureLearning_*` and `TestDispatch_SingleFamily85WithSibling_FailureLearningUnchanged`.
+- **`recurrence.Ledger.RecordClosure` is wired at deterministic retro closeout** (boundary-only escalation with nil `Escalator`/`Autofiler`, pinned by `TestC662_RetroCloseoutRecordsClosureInLedger`).
+- **A remediated gate's re-run deliverable passes through review before `recordAndBranch`.** Pinned by `TestRemediation_GateReRunIsReviewed`.
+- **`composeRepairBrief` leads with `CycleState.AuditFailReasons` (`runnerDiagnosedAudit`), then verdict defects, then findings.**
+  - Findings sort CRITICAL/HIGH then MEDIUM (`reportdoc.Findings`), flagging repeats from `audit-report.round<N-1>.md` (`reportdoc.FindingKey`).
+  - `archiveRepairPrompts` archives prior prompts as `<phase>-prompt.round<N>.txt` without overwriting existing archives.
+- **`repairRoundTier` raises tdd/build repair dispatches to `model_tier_overrides[audit_retry_2plus]`** when `AuditRepairActive` holds, clamped to the envelope on live and resume paths (`TestRepairRoundTier_*`, `TestRepairRoundDispatch_*`, `TestRepairRoundResume_*`).
+- **A colliding remediation slug never suppresses the retrospective, lesson, or defect inbox items.** Disambiguation hashes full defect text (`TestRepro1285_F1_CollidingRemediationSlugSuppressesRetrospectiveAndLesson`).
+- **`SealCycle` (`reset.go`) preserves stuck cycle history.** It moves the workspace to `<workspace>.reset-<UTCnano>/`, writes `reset-manifest.json`, bumps `lastCycleNumber`, appends a `cycle_label` ledger row, removes `cycle-state.json`, and updates `state.json` as an untyped map.
+- **`AutosealStaleMarker` auto-seals dead-PID markers at loop boot using `SealCycle(Force)`.** `markerShouldAutoseal` probes PID liveness and sets `SealOptions.AutomatedRecovery` (`TestMarkerShouldAutoseal_*`, `TestAutosealStaleMarker_*`).
+- **`SealOptions.AutomatedRecovery` sets role `operator-autoseal`** so dead-owner boot recovery cannot mint operator-signed ledger anchors.
+- **`SealCycle` takes `<state.json>.lock` across `failurelog.Record` and its state RMW.** That serializes concurrent `storage.UpdateState` callers without lost updates (`TestSealCycle_ConcurrentUpdateStateNoLostUpdate`, `TestSealCycle_ManyConcurrentUpdateStateWritersNoLostUpdate`, `TestSealCycle_LockReleasedPromptlyAfterCompletion`).
+- **`reset_concurrency_test.go` lives in `core_test` to avoid an import cycle** because `storage` imports `core`.
+- **A resolved fleet-rebase conflict never re-audits or reships on the stale base.** Unresolved conflicts stop the cycle (`TestRecoverFromShipError_ADebuggerResolvedConflictReentersTheRebaseNotAStaleReship`, `TestRecoverFromShipError_AConflictTheDebuggerLeftEndsTheCycleWithoutAReship`).
+- **A cycle ended by the debugger ends FAIL** (`BLOCK`, empty decision, or re-entry abort), releasing its inbox claim and recording a ship fail reason (`TestRecoverFromShipError_*`).
+- **`SealCycle` resolves a worktree's `state.json` symlink for both the lock and RMW without severing the link.** Pinned by `TestSealCycle_SymlinkedStateLocksCanonicalTarget`.
+- **`SealCycle` fences sealing on `runlease`, never `.evolve/.lock`.** Fresh heartbeats refuse with `ErrCycleOwnedLive` unless `--force` (`TestSealCycle_RegressionCycle395`, `TestSealCycle_LeaseFencing`).
+- **`LoadResumeState` falls back to a fleet per-run scan only on `ErrNoCheckpoint` without an active lane override.** Stale primary checkpoints do not fall through (`TestLoadResumeState_*`).
+- **Only an escalation-pause checkpoint is resumable by another process; `phase-complete` never is.** Pinned by `TestLoadResumeState_PhaseCompleteBreadcrumbIsNotDiscoverable`.
+- **`discoverPerRunResumeState` excludes candidates with fresh `runlease` records and resumes the newest valid sibling.** Pinned by `TestLoadResumeState_FreshLeaseExcludesCandidate`, `TestLoadResumeState_StaleLeaseDoesNotExclude` and `TestLoadResumeState_NewestStaleFallsBackToOlderValidAndSaysSo`.
+- **Discovery refuses a checkpoint that a later launch shipped past, and names the stopped lanes (2026-10-21, inbox item `resume-after-a-fleet-signal-stop`).**
+  - In wave 27 a SIGINT stopped lanes 1739 and 1740, which wrote no checkpoint. `--resume` then picked the quota checkpoint of cycle 1709 from the day before. Its `gitHead` was `unknown`, so the HEAD check did not apply.
+  - A run counts as finished when its run state is `end` or `aborted`, or when the ledger holds a landed ship for it. `landedShips` reads that row: `role: ship`, `kind: phase`, `exit_code: 0`. A shipped run state stays at phase `ship`, so the phase string alone does not say it shipped.
+  - A checkpoint is stale when a later cycle of another launch (another `goal_hash`) shipped after its `savedAt` (`shippedAfter`). It stays resumable after a pool refill of the same launch, a ship before the pause, or a later launch that failed. The refusal names the discard command `EVOLVE_CYCLE_STATE_FILE=<path> evolve cycle reset`.
+  - A checkpoint is also stale when a later launch of another goal started after its `savedAt` (`startedAfter`, 2026-10-21). The stopped lanes of that launch are the evidence. A run without `started_at` cannot be judged this way.
+  - A checkpoint older than policy `resume.max_checkpoint_age_h` (compiled default 192 h, one weekly quota reset plus a day) is stale too.
+  - When `origin/main` has only moved past the checkpoint's base, the checkpoint stays resumable, and the resume logs a WARN with the commit count (`warnMainMoved`). Main moves several times an hour through console merges. Ship's stale-base rebase (`staleBaseAsRebase`) lands the resumed cycle. The claim judge (`CheckpointResumable`) keeps the paused lane's claim.
+  - The checkpoint writers (`internal/checkpoint`) record the base as `gitHead`. The base falls back to the run's `worktree_base_sha` or `pre_cycle_head`. When `origin/main` cannot be read, the log says why. The check reads the local `origin/main` ref and does not fetch.
+  - Each stale refusal names `EVOLVE_CYCLE_STATE_FILE=<path> evolve cycle reset`. It names the deliberate override `EVOLVE_CYCLE_STATE_FILE=<path> evolve loop --resume` only for use while `evolve inbox claims` still shows the item held. An explicit state file logs a WARN that it waives the age check.
+  - Pinned by `TestLoadResumeState_RefusesACheckpointThatALaterLaunchStartedAfter`, `TestLoadResumeState_AMainThatOnlyMovedResumesWithAWarning`, `TestLoadResumeState_RefusesACheckpointOlderThanTheConfiguredAge`, `TestCheckpointResumable_AMovedMainKeepsTheCheckpointAndAllowHeadMovedWaivesTheAge`, `TestLoadResumeState_TheStateFileOverrideWaivesTheAgeBoundVisibly` and `TestBoundaryCheckpointers_RecordTheCycleBaseAsGitHead`.
+  - `perRunVerdict` judges each unfinished run: a live lease, no enabled checkpoint, a reason that is not resumable, or stale. `refusalList` names the stopped lanes and the stale checkpoints, up to 20, then a count. It sums the checkpoints that are not resumable by reason, such as `phase-complete 173`.
+  - `evolve cycle reset` renames the run dir to `<dir>.reset-<stamp>` (`resetArchiveMarker`), and discovery skips such an archive. A `savedAt` that is not RFC3339 leaves the checkpoint resumable, and the log line says that the stale rule did not apply.
+  - Pinned by the tests in `resume_signal_stop_test.go`. They write the shapes of real runs: a shipped run at phase `ship` with its ledger row, and a stopped lane at phase `build`.
+- **A resumed cycle writes its next checkpoint back to its resume origin, not the host singleton.**
+  - `ResumePoint.StatePath` records that file (singleton or lane per-run file).
+  - `ActivateResumeStatePath` points resolution there through `ipcenv.CycleStateFileKey` and returns a restore func (no-op if unchanged).
+  - Without it, a pause writes to the singleton while discovery checks the per-run file (`TestActivateResumeStatePath_RoutesResolutionToTheDiscoveredFile`, `TestActivateResumeStatePath_NoOpWhenAlreadyResolved`).
+- **`RunCycleFromPhase`'s worktree teardown runs before storage-lock release and reads live closeout state at defer.**
+  - `clearActiveWorktree` updates persisted state under the held storage lock, so teardown defers before lock-release (LIFO runs teardown first).
+  - The closure reads `execution.closeout` at defer time so early returns see zero values and preserve the worktree.
+  - Pinned by `TestRunCycleFromPhase_PrunesItsWorktreeOnNormalCompletion`, `TestRunCycleFromPhase_PreservesAFailedCycleWorktree` and `TestRunCycleFromPhase_PreservesAnAbnormallyExitedWorktree`.
+- **A resumed deliverable uses the fresh loop's skip set, and version-0 checkpoints add no extra skip.**
+  - `mandatoryExplanationReviewer` already delegates on version 0. Skipping version 0 at resume exempted contract and deliverable gates too ([ADR-0100](../adr/0100-declared-deliverables-gate.md) §4).
+  - Pinned by `TestBuildFloorReviewer_LegacyCheckpointVersionZeroIsExempt`.
+- **`RunCycleFromPhase` appends `role=auditor kind=agent_subprocess` and `role=builder kind=agent_subprocess` ledger entries.** Both bind to the resumed git HEAD so ship never reads stale bindings (`TestRunCycleFromPhase_EmitsAuditBinding`, `TestRunCycleFromPhase_EmitsBuildBinding`).
+- **`RunCycleFromPhase` accepts any phase in `o.runners`, not only the 13 `Phase.IsValid()` spine phases.** Advisor-inserted phases (for example `mutation-gate`) register through `MintPhase` and can resume; `PhaseEnd` and `PhaseStart` stay rejected (`TestRunCycleFromPhase_InsertedPhaseInRunnersAccepted`).
+- **A resumed advisor-inserted phase restores the transition kernel from `routing-plan.json` instead of the static state machine.**
+  - `RunCycleFromPhase` reads `{"phase","run"}` entries to find the next phase after the inserted one.
+  - When missing, the cursor degrades the inserted phase to its archetype instead of returning `core: invalid phase`.
+  - Pinned by `TestRunCycleFromPhase_InsertedPhaseTransitionsViaPlan` and `TestRunCycleFromPhase_MissingPlanDegradesNotInvalidPhase`.
+- **A resume-loop transition failure must run through `recordPhaseOutcome` before returning.** The stalled phase gets `<phase>-usage.json` with `abort_reason`, recording `FAILED_EXPLAINED` instead of [ADR-0044](../adr/0044-unified-phase-recovery-protocol.md) C1 `FAILED_UNEXPLAINED` (`TestRunCycleFromPhase_TransitionFailureRecordsAbortReason`).
+- **The resume loop (`resumeExecution.run`) mirrors fresh per-phase behavior as a first-class dispatch surface.**
+  - It stamps `PhaseStartedAt`, passes `ActiveWorktree` and `RunID`, resets `PhaseAudit` reasons, retires prior verdict artifacts, and awaits build normalization.
+  - It latches ship checkpoints like `applyPostReviewGuards` and calls `decideAfterAuditFail` so repair retries stay reachable during recovery.
+  - Its history branch calls deterministic `decideAfterRetro` directly, while the fresh loop adds advisory `decideAfterRetroRouted`.
+  - `seedAuditRepairContext`, `consumeAuditRepairGrant`, and `consumeBookkeepingRegradeGrant` key on `next`, because keying on `current` missed post-repair TDD runs.
+  - Resume omits the debugger signal override (ADR-0058 S3) and exits through `debugger→end`.
+  - Pinned by `TestResumePostDispatchExits_RecordTheirOutcome` and `resume_parity_*_test.go`.
+- **Resume post-dispatch errors record through `recordPhaseOutcome` without triggering failure-learning.** Feeding retro from one arbitrary error exit spends extra retro runs, so resume error exits are recording-only (`TestResumePostDispatchExits_RecordTheirOutcome`).
+- **`timingOwner` uses `context.Background()` for flushes, but iteration escapes copy the live `ctx` before `recordChokepointEscape`.**
+  - `recordChokepointEscape` calls `recordFailureLearning`, which skips retro only when its context is cancelled.
+  - All four mutated fields (`cs`, `state`, `result`, `phaseTimings`) read back so `abnormalEpilogue` never overwrites retro completions (`TestResumePostDispatchExits_RecordTheirOutcome`).
+- **Resume's terminal `WriteCycleState` after `completeCycle` is resume-only.** If it fails, `cycleCompletedNormally` still prunes the spent tree. A later `--resume` then fails loudly on the missing worktree instead of re-running phases.
+- **`normalizeWorktreeToBase` checks ancestry before resetting, because rebase recovery can orphan the persisted base.**
+  - `reset --soft` to a non-ancestor creates spurious diffs, so non-ancestors warn and skip. Both loops share this normalize step.
+  - Pinned by `TestNormalizeWorktreeToBase_SkipsNonAncestorBase`, `TestNormalizeWorktreeToBase_Idempotent`, `TestRunCycleFromPhase_NormalizesBuildWorktree` and `TestRunCycleFromPhase_NoNormalizeWhenResumingPastBuild`.
+- **Resume's history branch calls `finalizeRetroCompletion` where the fresh branch does.** Absent or invalid `disposition.json` always surfaces `disposition-gate:` in `RetroDecision`, never verified clean (`TestRunCycleFromPhase_HistoryBranchSurfacesDispositionGate`).
+- **The table in [2026-09-11-large-component-decomposition-plan.md](../../reports/2026-09-11-large-component-decomposition-plan.md) lists intentional differences between fresh and resumed loops.** Other differences are parity gaps to close.
+- **`applyDispatchPolicy` raises retried scoped items to `deep` after routing projection, even under `model_routing=static`.** Envelope limits still clamp the raise (ADR-0076 D). Pinned by `TestEscalatedBuildTier_RaisesAtThresholdEnvelopeless`, `TestEscalatedBuildTier_RaiseOnlyNeverLowers` and `TestEscalatedBuildTier_EnvelopeMaxClampsThroughRealGuardrail`.
+- **The next build's tier is the higher of two named rules: the ladder target and the ADR-0076 floor (shadow-stage contract F6).**
+  - `nextItemDecision` builds a complete `retryladder.Input` through `ladderInput`, the one builder that `askLadder` also uses. It then calls `retryladder.Next`.
+  - The class is the worst class of the scoped items (`worstScopedClass`): `capability` first, else the first class.
+  - No code outside `retryladder` builds a `Decision` or `Verdict` literal. When no scoped item has a class, nothing is asked and no event is emitted.
+  - The decision is recorded once per cycle from origin `cycleRun.escalatedBuildTier`. `cs.Ladder` takes the rung and the target of that decision.
+  - The old copy `nextItemStartRung` and the mapping of `cs.Ladder.Tier` to `deep` are deleted.
+  - The count threshold (`buildFloor`) is no longer an entry gate. It is the floor predicate and keeps its stderr signal.
+  - `composeBuildTier` returns the higher tier of the floor tier and the ladder target. The target counts only at `enforce` and only for a `raise`.
+  - An `unknown` failure at R0 now starts raised at R1. `retryladder.Next` places a `capability` failure at R0. It goes to R1 if an effort step is open and the fingerprint is new. Else it takes the tier climb.
+  - `nextItemDecision` is a pure query of one class from the R0 start rung, and `ladderTarget` joins the class, the query and the record. `recordStartRung` writes the cycle state and emits the event once. The floor line goes to the error writer, and only when the floor applies.
+  - Pinned by `TestEscalatedBuildTier_TheLadderTargetFeedsTheDispatchedTierOnlyAtEnforce`, `TestEscalatedBuildTier_TheFloorSignalNamesTheFloorOnly`, `TestEscalatedBuildTier_UnknownClassStartsNotStop`, `TestNoDecisionLiteralOutsideDecider`, `TestComposeBuildTier_TheHigherOfTheLadderTargetAndTheFloor`, `TestWorstScopedClass_CapabilityWinsThenTheFirstClass` and `TestEscalatedBuildTier_TheLadderDecidesTheStartRungAndTheFloorStillRaises`.
+- **A Build dispatch's `BudgetScale` carries the difficulty multiplier of the cycle** (ADR-0076 slice A).
+  - The engine uses it to stretch the artifact-wait deadline. A scale of 1.0 stays unset, so legacy dispatches stay byte-identical.
+  - The `cycle_size_estimate` signal is the existing scout and triage vocabulary. `router.Digest` parses it from `triage-report.md`, so no agent contract is new.
+  - The same signal scales the contract-correction limit of the BUILD phase only (`correctionLimitFor`). Audit and adversarial-review keep their configured ladder, because judgment budgets do not depend on difficulty.
+  - `scaledCorrectionLimit` rounds half-up and clamps to `policy.MaxContractCorrectionRetries`. It never shrinks the base. A multiplier of 0 or less is the identity, so a missing signal never zeroes the ladder.
+  - Pinned by `TestBuildBudgetScale_FromTriageReport`, `TestBuildBudgetScale_AbsentReportIsUnscaled`, `TestSizeBudgetMultiplier_MapsAndDefaults`, `TestScaledCorrectionLimit_RoundsAndClamps`, `TestScaledCorrectionLimit_BuildPhaseOnly` and the composed proof `TestSizeBudget_ComposedLargeCycleExtendsCorrectionLadder`.
+- **The archetype-to-phase mapping of `degradeInsertedSuccessor` never skips the audit gate.**
+  - A plan-role archetype (a planning phase that the advisor inserts) resolves to Build.
+  - A build or evaluate archetype (for example `bug-reproduction` or `fault-localization`) resolves to Audit. This mirrors the real bugfix flow.
+  - A control archetype resolves to Ship. An unknown archetype defaults to Audit, the safe integrity funnel.
+- **`gitWorktree.Cleanup` refuses to run when its worktree path resolves to the project root.**
+  - `git worktree remove --force` fails harmlessly there. The `os.RemoveAll` that follows then deletes the repository.
+  - The refusal is `sameDirectory`. It matches by inode when both paths exist, and by text when one does not. Thus a path that git cannot stat but that has the same text still refuses.
+  - The check lives in the provisioner, beside the `cycle-` gate of `deleteCycleBranch`. Thus every caller of `Cleanup` is covered, not only the exit path of the orchestrator.
+  - This matters on the resume path. `ActiveWorktree` comes from a saved checkpoint, not always from `worktree.Create`, and can name the project root. `shipDirect` of `ship` branches on the same shape.
+  - Pinned by `TestGitWorktreeCleanup_RefusesTheProjectRoot`, `TestRunCycleFromPhase_ProjectRootCheckpointSurvivesTeardown` and `TestSameDirectory`.
+- **`writeDeterministicLearning` files an inbox item only for a defect that the failure itself reports. It never files a copy of the synthesized summary.**
+  - A classed `FailureBlock` with zero `Defects` leaves the synthesized summary as the only entry. It files nothing.
+  - A `Defects` list with one entry that only repeats the summary is the same shape. It also files nothing. Both restate the failure and are not actionable.
+  - The retrospective is written in both cases. Only the inbox filing stops.
+  - The call site reuses `faillearn.structuredDefects`, the one named rule for this shape. It does not derive the check again.
+  - Pinned by `TestWriteDeterministicLearning_ClassedButDefectlessBlockFilesNothing`, `TestWriteDeterministicLearning_EchoDefectListFilesNothing` and `TestWriteDeterministicLearning_StructuredDefectsAreFiled`.
+- **Each correction directive asks for a numbered record. A correction of a source writer also asks the bridge for the worktree-evidence contract** ([ADR-0113](../adr/0113-correction-completes-on-worktree-evidence.md)).
+  - `composeCorrection(round, reason, remediation)` ends both branches with `correctionRecord(round)`. The agent appends a `## Correction N` section that names what it fixed and where, also when the fix is in another file. Thus the next review and every later reader see what each correction changed. A deliverable that is not Markdown is written again in full.
+  - The request states only what the agent must write and why. How the bridge decides completion stays out of the prompt.
+  - Both ladders thread their own ordinal: `corr` in `reviewWithCorrections` and `correction` in `reviewResumedDeliverable`. The salvage retry passes the same round through `composeContractSalvageRetry`.
+  - `PhaseRequest.BridgeCompletion` is the one rule for who may complete on worktree evidence. That is a request with a correction directive, a worktree and no `Fence`. The fence comes from the orchestrator's projection, so audit, adversarial-review and every unregistered phase are excluded. Every other request keeps the artifact contract, and core still judges the carried deliverable through the ordinary review.
+  - Pinned by `TestComposeCorrection_AsksForAnAppendedSectionNumberedByTheRound`, `TestCorrectionRecord_StatesTheAgentsDutyNeverTheHostsCompletionRule`, `TestCorrectionLadder_EachReDispatchAsksForItsOwnNumberedSection`, `TestCorrectionCallSites_PassTheRemediation` (it also scans `resume.go`) and the three `TestPhaseRequest_BridgeCompletion_*` tests. The rule's file, `bridge_completion.go`, is on the protected-surface manifest of the guards.
+- **The remediation fix directive asks for the same numbered record.** `maybeRemediate` in `cyclerun_remediate.go` ends the builder fix directive with `correctionRecord(round)`, numbered by the remediation round. The builder appends a `## Correction N` section to its report. The placeholder check of the build floor already parses that heading (`correctionHeadingRE`). The read-only gate re-verify directive is unchanged. Pinned by `TestRemediation_FixDirectiveAsksForTheRoundsNumberedCorrectionRecord` and `TestRemediation_RequestedRecordRoundTripsThroughThePlaceholderCheck`.
+- **The completion contracts are one typed vocabulary** (`ports.go`).
+  - `CompletionContract` declares `CompletionArtifact`, `CompletionStdout`, `CompletionGit` and `CompletionWorktreeEvidence` once. It sits beside `BridgeRequest.Completion`, which carries that type.
+  - The zero value `""` is the artifact contract. Only the tmux drivers of the bridge honor a contract. The headless drivers ignore it.
+  - The phase judge, the failure advisor and the retry adjudicator name `CompletionArtifact`. The advisor package cannot import core, so it keeps its own string and `bridgeRequestOf` converts it at the seam.
+  - The values are wire names. The bridge reads them from `--completion` and `BRIDGE_COMPLETION`, and they travel in the JSON of the request.
+  - Pinned by `TestBridgeRequest_EachCompletionContractTravelsAsTheNameTheBridgeParses`, and from the bridge side by `TestCompletionContractVocabulary_SpelledOnce` and `TestCompletionContractVocabulary_EveryRequestNamesItsContractByTheTypedConstant`.
+- **The two branches of `composeCorrection` differ in how they forbid collateral changes.**
+  - The branch for a gate-authored remediation relays it verbatim. Only the rejecting gate knows what "fixed" means for its own violation.
+  - That branch omits "do not change unrelated files". Some remediations must create an artifact that the deliverable is not, and that clause forbids the requested fix.
+  - The default branch keeps the no-collateral instruction. There the artifact exists and needs only a correction.
+  - The rejection `reason` string must survive byte for byte and appear once. It carries the `[code] message` tokens of `deliverable.summarize()`.
+  - `contractViolationCodeRE` (`contract_escalation.go`) parses those tokens back out of the directive downstream. The re-dispatched agent reads the literal violation text.
+  - A lossy reformat, a cut or a copy breaks both consumers at once.
+  - Pinned by `TestComposeCorrection_CarriesReasonVerbatim`, `TestComposeCorrection_FramingSurroundsTheReason` and `TestComposeCorrection_EmptyReasonStillProducesADirective`.
+- **`backoffSleep` is a package var, not an `Orchestrator` field.**
+  - `TestMain` can then zero it once for the whole test suite. Each retry test does not need to inject a no-op sleep at construction.
+  - `executeRetryBackoff` is a free function. A per-instance field forces per-test churn that the package var removes.
+  - It is set once before any test runs, so concurrent reads by parallel tests are safe.
+- **`computeRetryEnvelope` is the single retry authority of the category table of ADR-0072. Nothing else decides legality.**
+  - It replaces two things that disagreed. `fp.Categories[...]` was read for `Level` alone, and Action, MaxRetries and FixType were unused. ADR-0092 built a parallel `max_audit_repair_attempts` knob and a disposition-prose eligibility rule that reached the same cap of 2 on their own.
+  - It is a pure predicate: it does no I/O, and the policy is passed in. Thus the live, routed and resume paths get the same answer from one table.
+  - A declared class normalizes through `failurelog.NormalizeLegacy` before the lookup. The repo runs two vocabularies: `infra-systemic` and `transport-hang` in policy, `infrastructure-systemic` and `exit-transport-hang` in failurelog. The legacy `audit-fail` and `FAIL` both mean `code-audit-fail`. Without normalization, a retryable class is declined by mistake.
+  - A system-level declared class does not halt at this chokepoint. Both floor gates require `IsFloor`.
+  - An agent writes the declared class, so it is unauthenticated and uncorroborated. It must not stop the batch on prose alone. Non-floor system categories such as transport-hang and non-progress can stop it that way.
+  - A decline routes to retro, where the full two-gate floor decides. Only the deterministic floor candidate (gate 1) halts here.
+  - Pinned by `TestComputeRetryEnvelope`, `TestComputeRetryEnvelope_CapComesFromThePolicyTable`, `TestComputeRetryEnvelope_ZeroCapDisablesRetry` and `TestComputeRetryEnvelope_DeclineReasonsNameWhichVocabularyFailed`.
+- **`policyCategoryFor` is the one join between two vocabularies.**
+  - The failurelog vocabulary has 13 classes. The audit contract renders it and the deliverables gate enforces it.
+  - The policy vocabulary has 7 categories. The retry table uses them as keys.
+  - Before this join, the envelope looked up a failurelog spelling in the policy table and declined it as "unrecognised class". The audit prompt itself recommended some of those words.
+  - A known classification joins to a category that the default table knows, or to `""`.
+  - `""` means a failure that no rebuild repairs. Examples: a human abort, an operator reset, an integrity breach, a ship-gate config, a transient outage, a rejected intent or a fatal loop.
+  - The envelope declines it by name, not as unrecognised.
+  - Pinned by `TestPolicyCategoryFor_JoinsEveryKnownClassificationOrSaysNone`.
+- **The liveness fence of `SealCycle` checks the PID, not only the freshness of the lease.**
+  - `SealOptions.PidAlive` passes a liveness probe to the fence through `runlease.OwnerLive`.
+  - An owner whose process is dead but whose lease heartbeat is fresh now seals without `--force`. A live owner (fresh lease, live pid) still refuses.
+  - A nil `PidAlive` keeps the old freshness-only fence for a caller that did not migrate.
+  - Pinned by `TestSealCycle_DeadOwnerFreshLease_SealsWithoutForce`, `TestSealCycle_LiveOwnerFreshLease_StillRefuses` and `TestSealCycle_NilPidAlive_PreservesFreshnessOnlyBehavior`.
+- **`shiperror.go` is a back-compat shim over `internal/shiperr`, a leaf with no dependency.**
+  - Type aliases, const re-declarations and thin func wrappers keep the call sites of `core.ShipError`, `core.Code*`, `core.NewShipError` and `core.AsShipError` unchanged.
+  - Ship (the constructor) and core (the matcher) both import `shiperr` in one direction.
+  - Every ship error code must stay reachable through `core`, not only `shiperr`. The consumers, the ship phase and the debugger-routing layer, import `core`.
+  - Pinned by `TestCodeManifestGate_DualRegistered` and `TestCodeRepoContractGate_DualRegistered`.
+
+- **`seedTaskRecall` always replaces the inherited recall context, also for a no-match result, on both dispatch paths.**
+  - A scoped lane cannot reuse the memory of an unrelated task on resume.
+  - It reads the existing durable lesson corpus only. It persists no second mutable memory summary.
+  - Pinned by `TestTaskRecall_ReplacesStaleMemoryWithoutMutatingCaller`, `TestAdvisorPlanInput_RecallsGoalWithoutHistory` and `TestDispatch_TaskRecallWithoutFailureHistory` (integration tier).
+
+- **`ValidateSafetyInvariants` is the load-time trust anchor for the ship floor** (ADR-0060). The legality graph and the gates are config. Thus the check of the floor covers graph and config *roles* (mandatory anchors, verdict branches), never phase names. Any phase can then be renamed without a weaker floor. Each check and its pinning test:
+  - Branch targets (`on_pass`/`on_fail`) must name a known phase that is a legal successor; config selects among legal edges and never invents one (ADR-0058): `TestValidateSafetyInvariants_IllegalBranchTarget`, `…_UnknownBranchTarget`.
+  - A config spine (`SpineOrder`) must join known phases by legal edges. `Next` walks the spine and does not check `CanTransition` again. An illegal jump such as scout→ship then routes around an anchor: `…_IllegalSpineEdge`, `…_UnknownSpinePhase`.
+  - `legal_successors` must name only known phases on both sides. `legalGraphFrom` drops an unresolvable name with no sign, so a typo degrades the graph with no load error: `…_UnknownLegalSuccessor`, `…_UnknownLegalSuccessorTarget`.
+  - A mandatory phase whose artifact gate constrains the verdict may accept only shippable verdicts (PASS/WARN), so a config cannot ship a FAILed evaluation: `…_FloorGateAcceptsOnlyShippableVerdict`.
+  - Some mandatory phase must gate on a shippable verdict (F⊆M). Without one, `SpineSatisfiedUpTo` admits ship with no verdict gate. A presence-only gate with an empty `verdict_in` does not count. The check runs only when the catalog describes a mandatory phase. A synthetic catalog in an orchestration unit test cannot describe the gate of the evaluator: `…_NoMandatoryEvaluatorRejected`, `…_PresenceOnlyEvaluatorRejected`, `TestSpineSatisfiedUpTo_ConfigurableMandatoryWeakensGate`.
+  - Every mandatory anchor must be reachable from the start node, and a graph with no start node is itself a violation: `…_StrandedMandatoryAnchor`, `…_NoStartNodeRejected`.
+  - Every start→ship path must traverse a floor evaluator. Ship (the last mandatory anchor, by registry convention) must be unreachable once the whole evaluator set is deleted from the graph. Only the evaluator carries the verdict floor. Thus `SpineSatisfiedUpTo` backs the non-evaluator anchors at run time: `…_EvaluatorBypassRejected`, `…_TwoEvaluatorsCollectiveDominance`. The reference flow passes (`…_ReferenceFlowPasses`).
+- **Per-cycle worktree provisioning isolates the source-writing phases (tdd, build) from the live tree.** A failed or buggy cycle cannot change it. The only write allowance of the role gate is `phase==build && ActiveWorktree!=""`. See ADR-0027.
+- **`gitWorktree.Create` names the branch and the directory on the stable per-root lane, not on the run ID of each invocation.** Thus concurrent sibling worktrees of one repo never collide on a global `cycle-<N>` branch, and the worktree name survives resume. Pinned by `TestGitWorktree_ConcurrentSiblingsNoBranchCollision` and `TestGitWorktree_GuardStateIsRunScoped`.
+- **A reused worktree is revalidated (`git rev-parse --git-dir`) and quarantined clean before its cycle resumes.** A pruned ref can leave a stale directory that `os.Stat` sees and git rejects. The uncommitted dirt of a prior failed try can otherwise ride into the audited tree of the reused cycle. Pinned by `TestEnsureCleanWorktree_QuarantinesInheritedOrphanRedTest` and `TestEnsureCleanWorktree_RepeatQuarantineNeverOverwritesSalvage`.
+- **`gitWorktree.Create` always cuts a named branch, never `--detach`.** Worktree-aware ship resolves the cycle branch with `git symbolic-ref --short HEAD` and fast-forward merges it to main. A detached HEAD gives an empty branch, and ship fails. Pinned by `TestGitWorktree_CreateUsesNamedBranch`.
+- **A fresh lane is based on the current upstream tip, resolved only on the create path.** The reuse path never rebases a live lane, because that discards work in progress. Pinned by `TestGitWorktree_Create_ReuseSkipsFetch` and `TestGitWorktree_Create_FetchesOriginBeforeBasingLane`.
+- **`git worktree add` retries on lock contention.**
+  - Every fleet lane shares one `.git`. Concurrent `git worktree add` calls can collide on the repo-level lock and return rc=255 with no stderr beyond "Preparing worktree".
+  - The provisioner treats that as retryable. After the last try it still fails loudly with the same error.
+  - The retry announcement says "retryable", not "transient". It fires for each failure that the classifier does not rule out, and that is not the same as an established contention case.
+  - Pinned by `TestWorktreeAddRetry_LockCollisionStillRetriesToBound`, `TestWorktreeAddRetry_AnnouncementDoesNotClaimUnclassifiedTransience`, `TestGitWorktreeCreate_RetriesTransientAddFailure` and `TestGitWorktreeCreate_PersistentFailureStillFailsLoudly`.
+- **`laneStartRef` never bases a fresh lane on the HEAD of the local checkout.**
+  - In a multi-lane fleet, the shared checkout falls behind the remote as sibling lanes land. So it fetches origin and cuts from the resolved integration head.
+  - A fetch failure fails loudly. It does not base the lane on the stale local tip. A repo with no remote falls back to `"HEAD"`.
+  - Pinned by `TestLaneStartRef_IntegrationHeadAuthority`, `TestGitWorktree_Create_NoOriginFallsBackToLocalHEAD` and `TestGitWorktree_Create_FetchFailureIsFatal`.
+- **A local `main` ahead of origin is a lane base only when every ahead commit is proven (2026-10-21).** `unprovenAhead` (`landed_main.go`) reads `origin/<branch>..<head>` and accepts two commit kinds.
+  - A boundary commit changes only `knowledge-base/cycles/`, `.evolve/inbox/` or `recoveryretro.DocsHome` (`docs/retrospectives/`): a dossier closeout, the loop's inbox stamps or a recovery retrospective.
+  - The boundary publishes recovery retrospectives since 2026-11-10, and the list did not name their home. On 2026-11-11 two of them deferred all 16 lanes of wave 166. The list now takes the home from `recoveryretro`, and `TestLaneStartRef_ARetrospectiveThatTheBoundaryPublishedIsAProvenBase` runs the real publisher.
+  - A merge is accepted when origin holds each of its other parents, as for the `evolve sync-main` merge.
+  - Any other commit, such as a strand from an older binary or a manual commit, makes `laneStartRef` refuse the base and name the commit. The lane then defers.
+  - The check trusts a merge by its parents and does not read the merge's own conflict resolution. The first two prefixes come from a survey of 200 closeout and stamp commits on origin/main (2026-10-21). The third is `recoveryretro.DocsHome`, which the boundary step publishes since 2026-11-10.
+  - `rebaseCycleBranchOntoMain` runs the same check before the fleet rebase. An unproven commit refuses the rebase, so the identity carry and ship never treat it as a landed peer (cycle 1830). A fault while reading the range is a refusal too.
+  - Pinned by `TestLaneStartRef_IntegrationHeadAuthority`, `TestRebaseCycleBranchOntoMain_AnUnpushedCodeCommitOnLocalMainIsNotALandedPeer`, `TestRebaseCycleBranchOntoMain_BoundaryCommitsAndASyncMergeStillCarry` and `TestUnprovenAhead_AFaultIsNotAProof`.
+- **`laneStartRef` fetches only the base branch, and retries ref-lock contention.**
+  - It resolves the default branch first (`originDefaultBranch`) and fetches it alone. It uses `gitexec.FetchOriginBranch` with the explicit refspec `+refs/heads/<branch>:refs/remotes/origin/<branch>`.
+  - One bare store backs the runtime plane, every fleet lane and every console dev worktree. Any of them can fetch at the same moment.
+  - A bare `git fetch origin` updates every remote-tracking ref. Contention on any unrelated ref used to fail the base of the lane. In cycle 1806 it was a train branch that `gh pr update-branch` had just moved.
+  - Contention on the base ref itself (`cannot lock ref`, `unable to update local ref`) is retried up to `gitexec.DefaultFetchAttempts` with the shared 2 s and 4 s backoff.
+  - The backoff clock is the `worktreeAddRetrySleep` seam that the add retry also uses. Each retry is announced as `[worktree] retry N/M: git fetch origin <branch> after ref-lock contention rc=…`.
+  - The branch is the default of the remote, never a hard-coded `main`.
+  - Pinned by `TestLaneStartRef_FetchesOnlyTheDefaultBranch`, `TestLaneStartRef_FollowsTheRemotesDefaultBranch` (origin/HEAD → `origin/trunk`), `TestLaneStartRef_RetriesRefLockContention`, `TestLaneStartRef_PersistentContentionFailsAfterTheBound` and, against real git with a held `.lock` file, `TestLaneStartRef_RealLockOnAnUnrelatedRefDoesNotFailTheBase` and `TestLaneStartRef_RealLockOnTheBaseRefIsRetried`.
+- **A fleet lane gets two provisioning tries before it defers.**
+  - In fleet mode, `WorktreeProvisioner.Create` can fail after its own fetch and add retries. Then `newCycleRun` calls `reprovisionWorktree`. It logs a `re-provisioning once` WARN and calls `Create` again.
+  - `Create` is idempotent. The second call reuses a valid half-built worktree or replaces an invalid one.
+  - A sequential cycle calls `Create` once, as before. It runs on best effort with no worktree, so a second try gains nothing.
+  - Pinned by `TestRunCycle_AReprovisionedFleetLaneRunsNormally` and, for the single sequential call, `TestRunCycle_ASequentialCycleWithoutAWorktreeKeepsItsBestEffortRun`.
+- **A provisioned worktree is checked before the cycle uses it.**
+  - `verifyFreshCycleSource` refuses a worktree that already holds an occupied copy of the identity of this fresh cycle. The check runs after the upstream fetch.
+  - The refusal ends the cycle before its state is persisted or any phase dispatches. The refused worktree is preserved. `Create` may have reused it and does not say if it did.
+  - The comment that said this in `newCycleRun` was removed on 2026-10-06 with its stale "creation remains best-effort" sentence. It is archived in [the comment history](../../history/code-comments/internal-core.md).
+- **A fleet lane that still has no worktree is DEFERRED before any phase dispatches. It is never run and never FAILed.**
+  - In fleet mode (`EVOLVE_FLEET=1`) the bridge refuses every launch without an explicit worktree (`fleet mode: explicit worktree required`, exit 10).
+  - Before, the dispatch ran anyway and sealed the cycle FAIL. It wrote a failure digest, ran failure learning, queued a lesson about the task and counted toward the consecutive-failure rules. The cause was an infrastructure fault (cycle 1806).
+  - Now `newCycleRun` returns a `*LaneDeferral{Cycle, Cause}` before it persists the cycle state.
+  - `deferLaneWithoutWorktree` records one host ending: phase `start`, verdict `SKIPPED`, abort reason `lane-worktree-deferred: <cause>`. It writes it through `cycleRun.flushPhaseTimings`, the one timing writer.
+  - Thus `cyclehealth.ClassifyOutcome` reads the cycle as `DEFERRED`, the existing deferral outcome that the quota wall also uses.
+  - The seal is `cycle.sealed` WARN `ORCHESTRATOR_LANE_DEFERRED` (`fields.step=worktree`, `fields.cause`).
+  - The cycle writes no failure digest, `audit-fail-reason.json`, failure-learning carryover or retrospective. Thus neither the digest rules of the pipeline-blocker breaker nor the consecutive-FAIL count of the operator sees a task failure.
+  - `evolve cycle run` releases any claim of the cycle with no failure bump and exits `fleet.ExitDeferred` (5). The wave counts that as deferred, not failed.
+  - A sequential cycle keeps its best-effort run. There the bridge has the project-root fallback, and the failure digest records the provisioning cause as before.
+  - Pinned by `TestRunCycle_AFleetLaneWithoutAWorktreeDefersBeforeAnyDispatch` and `TestRunCycle_ASequentialCycleWithoutAWorktreeKeepsItsBestEffortRun`.
+- **A deferral that does not clear halts the batch.**
+  - A deferral writes no failure digest. Thus the digest rules of the pipeline-blocker breaker never see it.
+  - A persistent provisioning fault defers every lane of every wave until `--max-cycles`. Examples are a stale `refs/remotes/origin/main.lock` in the shared store, a network or credential outage, or any deterministic `Create` error.
+  - `CollectBatchLaneDeferrals` reads the run dirs of the batch through `cyclehealth.ClassifyOutcome`. It keeps only the `DEFERRED` cycles whose abort reason has the `lane-worktree-deferred` prefix. Thus a quota DEFERRED never counts.
+  - `EvaluateLaneDeferrals` halts on `failure_policy.thresholds.lane_deferral_halt_ceiling` consecutive deferred cycle numbers. The default is 3, a non-positive value keeps the default, and policy cannot disable the rule. The rule is `lane-deferrals`, and the reason names the last git cause.
+  - A cycle between them that did not defer (a ship, a FAIL) breaks the run.
+  - A deferred cycle is transparent to the `consecutive-failures` run. `LaneDeferredCycleSet` passes the deferred cycles of the batch in `BlockerBreakerConfig.LaneDeferredCycles`, and `consecutiveRun` steps over them (`adjacentOver`). They neither count nor break it.
+  - Thus a lane that defers between failing lanes cannot hide the failures: F D F D F halts as `consecutive-failures`. A ship still breaks the run.
+  - Both rules use one counter, `consecutiveRun`. The run-dir walk is shared with `CollectBatchFailureDigests` (`batchCycleNumber`).
+  - A deferral whose record cannot be written (the workspace cannot be created) is not returned as a deferral. `deferLaneWithoutWorktree` returns a plain error that names the unrecorded deferral and the provisioning cause. Thus the cycle fails visibly, and does not defer where the breaker cannot see it (`TestRunCycle_ADeferralThatCannotBeRecordedFailsLoudly`).
+  - Pinned by `TestCollectBatchLaneDeferrals_CountsOnlyWorktreeDeferralsInTheBatch`, `TestEvaluateLaneDeferrals_HaltsOnlyOnAnUnbrokenRun` and `TestConsecutiveFailures_LaneDeferredCyclesAreTransparent`; the halts themselves by `cmd/evolve`'s `TestBlockerBreakerHalt_ConsecutiveLaneDeferralsHaltWithTheGitCause` and `TestBlockerBreakerHalt_AlternatingDeferralsAndFailuresHalt`.
+- **Console hand-offs past a ceiling in a rolling window halt the loop** (`no_work_handoff_breaker.go`, inbox `no-work-hand-off-rate-alarm`). Since F30 a triage that empties `top_n` by drops ends its lane as planned no-work (exit 0). No FAIL rule counts the item that it hands to the console. `CollectNoWorkHandoffs` reads the last `window` cycle dirs above the acknowledged mark. It keeps those whose `committedset.HandedOff` record names a routed item, so an empty-backlog no-work cycle does not count.
+  - `EvaluateNoWorkHandoffs` halts at the ceiling with the fingerprint `NoWorkHandoffFingerprint(last)`. `NoWorkHandoffsResolvedThrough` reads the highest acked cycle from the resolved-fingerprints ledger.
+  - Pinned by `TestCollectNoWorkHandoffs_ReadsTheLastWindowOfCyclesAboveTheAckMark`, `TestEvaluateNoWorkHandoffs_HaltsAtTheCeilingWithAnAckableFingerprint` and `TestNoWorkHandoffsResolvedThrough_IsTheHighestAckedCycle`.
+- **`integrationHead` resolves the base of a fresh lane to the branch that the landing targets, not always `origin/<default>`.**
+  - The remote tip is authoritative off the default branch, or when the local main is current or behind. The wave boundary fast-forwards the local main.
+  - The local main is authoritative when it sits strictly ahead, because its unpublished landings ride the next push.
+  - A diverged history is refused loudly. It does not pick either side.
+  - Pinned by `TestLaneStartRef_IntegrationHeadAuthority`.
+- **`linkGuardDeps` symlinks the live dispatcher binary and the guard-read state files into every fresh worktree.**
+  - The PreToolUse hooks of the trust kernel run `$CLAUDE_PROJECT_DIR/go/bin/evolve guard ...`. The harness pins `CLAUDE_PROJECT_DIR` to the cwd (the worktree), never to a value that is set before.
+  - A fresh checkout has neither the binary nor the `.evolve/` state. They must be linked in, or the hooks fail and the source phases stall.
+  - `cycle-state.json` links to the `run.json` mirror of the run, not to the host-global file. Concurrent runs hold whichever file the last run wrote. The link can dangle for a short time, until the first `WriteCycleState` resolves it.
+  - A failed link is logged, not swallowed. A missing state link can let a guard read an empty state and wrongly allow a denied tool.
+  - Pinned by `TestGitWorktree_GuardStateIsRunScoped`.
+  - The `state.json` link is also the cycle-worktree mark that `inboxmover` reads. A mutating inbox verb refuses when its inbox directory sits beside that link, and names the plane root. Thus no `inboxmover` verb moves the tracked inbox copy of the worktree ([internal-inboxmover.md](internal-inboxmover.md)). Pinned by `TestProvisionedWorktree_ItsTrackedInboxCopyRefusesTheMover`.
+- **The cross-lane mint exemption verifies content, not only registry membership.**
+  - The registrar records a minted name in the shared `mintregistry` before it persists the files. Thus a mint of a concurrent fleet lane that lands mid-phase is exempt from the tree-diff guard by name.
+  - A registered name alone buys nothing. The guard also parses the on-disk `phase.json` again against the same spec-side clamp that the registrar enforces. The file must parse, be valid at the user floor, be optional, and have a name that matches the directory.
+  - Thus a forged registry entry with an unclamped spec still aborts loudly.
+  - A legitimate mint writes exactly `phase.json`. Any companion file under a registered name is still a leak.
+  - A corrupt registry file is quarantined at once (renamed aside). It does not degrade the exemption fleet-wide, and the next read sees a clean empty registry.
+  - A mint older than `mintregistry.TTL` no longer exempts its path. Thus the registry cannot decay into a standing allowlist.
+  - Pinned by `TestGuardExemptsConcurrentLaneMintedPhaseConfig`, `TestGuardStillAbortsUnregisteredPhaseConfigLeak`, `TestGuardAbortsForgedRegistryEntryWithUnclampedSpec`, `TestGuardAbortsCompanionPayloadUnderRegisteredMint`, `TestGuardQuarantinesCorruptRegistryAndStaysArmed` and `TestGuardStillAbortsExpiredMintPhaseConfigLeak`.
+- **`truncateGoal` and `maxGoalTextChars` project the goal-text cap of the advisor. They are consumers, not a second definition.**
+  - The goal section of the judge and the digest of the task recall both render through this projection. It is `textcap.TruncateRunes` applied at `advisor.MaxGoalTextRunes` (4000).
+  - Thus core never re-implements the bound of the advisor.
+  - Pinned by `TestTruncateGoal_ProjectsTheAdvisorCap`.
+- **The advisor plan never offers a phase whose persona doc is known to be missing.**
+  - Before it makes the plan, the orchestrator probes every runner that is catalog-Optional, non-floor and implements `PersonaProber`. It hands the absent ones to the router as `RouteInput.UnavailablePhases`.
+  - Mandatory and floor phases are never probed. Their absence stays a loud dispatch failure and is never a silent exclusion.
+  - `unavailablePhaseReason` treats a wrapped `ErrAgentDocMissing` as the one deterministic reason to exclude a phase.
+  - These cases leave the phase selectable. A runner has no `PersonaProber`. A phase has no runner. A probe fails with no known absence. Thus dispatch shows the real cause, not a guess at plan time.
+  - Pinned by `TestAdvisorPlanInput_ListsPhasesWithMissingPersona` and `TestWriteRoutingContext_UnavailablePhasesAreNamedNotOffered`.
+- **`VerdictReason` does not replace the wire types.**
+  - `PhaseResponse.Verdict` and `FailedRecord.Verdict` keep their bare string for the stability of the ledger, the hash chain and the JSON.
+  - `VerdictReason` comes from the `Diagnostics` of a phase. It carries the extra signal that the orchestrator needs to react (classify → PROCEED/RETRY/BLOCK) and that the advisor needs for recall.
+  - `ReasonFromDiagnostics` projects the Summary through `cyclestate.ErrorMessages`, the one rule that every reason surface uses. Thus the verdict identity of the ledger never names a FAIL differently from the `FailedRecord`, the line of the chokepoint log or the seal.
+  - `Taxonomy.Consequence` has the type `failureadapter.Classification`, not a free string. A mismatch with the vocabulary of the failure adapter is then a compile error, not a surprise at run time.
+  - `Source` and `FailureMode` stay free strings. They are descriptive and are not control flow.
+- **The source-write axis is declared twice on purpose.** The two homes are `writes_source` in the phase registry, and the `WorktreePhase` literal as the catalog-less floor of the role gate.
+  - The role gate (`internal/guards`) has only the `CycleState` and no catalog. It relies on the fixed literal for the built-in source writers. This is defense in depth, and it is identical to the config value.
+  - `TestRegistry_DeclaresWriteAxisForSourceWriters` iterates the content of the loaded registry, with no hard-coded phase name. Thus a drift between the two homes fails the test.
+- **The `os.RemoveAll` of `gitWorktree.Cleanup` never runs against a path that this provisioner did not create.**
+  - `deleteCycleBranch` runs a non-force `git branch -d` only. It relies on the merged-check of git as its safety net, and does not escalate to `-D`.
+  - It is gated on the `cycle-` leaf prefix. Thus Cleanup never deletes the branch of an unrelated path.
+  - Pinned by `TestCleanup_DeletesMergedCycleBranch` and `TestCleanup_UnmergedBranchSurvives_WarnsOnly`.
+- **`resolveWorktreeBaseSHA` records the HEAD of a reused worktree verbatim as `WorktreeBaseSHA`.**
+  - If HEAD is a salvage snapshot, it walks back to the first non-snapshot ancestor.
+  - The snapshot SHA as a base makes `normalizeWorktreeToBase` soft-reset onto the commit that salvage protects. The preserved diff then reads as empty.
+  - The walk applies only to a snapshot HEAD. A walk-back for every HEAD re-bases each ordinary lane.
+  - When HEAD is readable but its ancestry is not, the captured HEAD is still returned verbatim with a WARN, not an error. An empty base disables normalization, and that is the worse outcome.
+  - The missing-base scenario of `TestVerdictCacheCollisionRegression` depends on this fail-open path. It stubs `rev-parse HEAD` and needs the capture to survive a failed ancestry walk.
+  - A chain that is snapshots all the way down has no honest base. It fails loudly and does not fall back to the snapshot or to an empty string.
+  - Pinned by `TestWorktreeReuseBase_SalvageSnapshotHEADResolvesToFirstNonSalvageAncestor`, `TestWorktreeReuseBase_SalvagedWorkIsPendingInTheReviewDiffAfterNormalize`, `TestWorktreeReuseBase_StackedSalvageSnapshotsResolveToTheCommitBeneathAll`, `TestWorktreeReuseBase_OrdinaryHEADIsRecordedVerbatim`, `TestWorktreeReuseBase_CommitMentioningSalvageInBodyIsNotTreatedAsASnapshot`, `TestWorktreeReuseBase_UnresolvableSnapshotAncestorFailsLoudly`, `TestWorktreeReuseBase_UnreadableAncestryRecordsHEADVerbatim`, `TestNewCycleRun_UnresolvableSnapshotBaseFailsProvisioning` and `TestWorktreeReuseBase_ProvisioningPathRecordsGuardedBaseInCycleState`.
+- **`inPlaceWorktree` is the one predicate that every worktree mutator checks before it touches a worktree.**
+  - The mutators are `normalizeBuildWorktree`, `recoverBuildLeak`, `worktreeContentSHA`, `snapshotPreservedWorktree`, `rebaseCycleBranchOntoMain`, the `Cleanup` of the provisioner and the teardown message.
+  - A cycle never normalizes, reverts, stages, commits, rebases or removes the project root of the operator. This includes a symlink alias or a relative spelling of it.
+  - An empty `projectRoot` is unknown, never the root.
+  - Pinned by `TestWorktreeMutators_RefuseTheProjectRoot`.
+- **Failure routing and breaker rules.**
+  - A guard abort is pipeline machinery that failed. It is never a task defect, so its pre-class is `guard-class`.
+  - A digest whose fingerprint asserts no defect identity is "unexplained". Distinct failures collapse into such buckets by construction, so the identical-fingerprint rule never counts them. The unexplained rule owns them.
+  - The consecutive-failures rule is evaluated last. When two rules trip together, the more specific rule names the halt.
+  - An acknowledged fingerprint is excluded from the identical-fingerprint count and from the consecutive streak. A resumed batch that counts it will halt again before the fix is verified.
+  - Cycle numbers are batch-global. A fully failed wave of width 2 adds 2 to the streak. A missing digest is a PASS and splits a streak.
+  - `ParseConsumptionFingerprint` needs the literal `fingerprint` token before the triplet, so a pipe-delimited path never matches. It fails closed.
+  - The ack ledger `.evolve/resolved-fingerprints.json` is written by a tmp-and-rename, so no reader sees a partial ledger. A missing ledger is an empty set.
+- **Audit round bookkeeping.**
+  - The previous round's verdict artifacts are retired before the pre-phase cycle-state write on both dispatch surfaces. A crashed round's verdict is therefore retired on resume.
+  - If archiving fails, the stale file is removed. A surviving verdict is replayed.
+  - A counter rollback can leave an archive in place. The first retirement's evidence is never overwritten.
+  - `AuditRepairAttempts` is a monotonic counter, not a flag for "repairing now". Audit re-reads its own artifacts, so re-injecting its own rejection is circular.
+  - A bookkeeping regrade matches only at the start of a record, so a quoted occurrence inside another message cannot match. Producers never emit a `narrative=FAIL` conflict line. The matcher rejects one that is forged.
+  - A FAIL with green artifacts and no `AuditFailReasons` is the signature of a forged verdict.
+- **Audited tree.** The tree is the one on the auditor row that ship binds. A run without such a row gives an empty entry, not an error.
+- **Boot quarantine.** Boot recovery re-pins the ship binary in the same pass. Quarantining it reopens the SHA mismatch that the re-pin heals. Git can report a collapsed untracked parent directory that `classifyDirtyPaths` cannot exclude, so the pathspec excludes the ship binary too.
+- **Console lease.**
+  - The lease lives in the git common dir, outside every worktree, so no lane phase can write or shadow it.
+  - An absent, malformed, expiry-less or expired lease reads as an empty set, and an unresolved hub gives no path. The guard stays armed in every degraded shape.
+  - `expires_at` is required. No expiry means no lease.
+  - The lease is adopted once at cycle start, so a write in mid-cycle cannot waive its own cycle. The logged digest comes from the bytes that were adopted, not from a second read.
+- **Build floor.**
+  - The floor diffs against the cycle base. The builder commits its work, so a HEAD diff is empty at review time and the floor approves with nothing checked.
+  - The protected-surface check turns rename detection off. A file moved out of the surface is judged by its old path too. A nil predicate fails open, and the ship tripwire stays armed.
+  - Changed packages are tested after `reviewAndGuard` normalizes gofmt and derived projections, so the tested tree is the tree that Audit receives.
+  - An added package that is gated by build tags is invisible to the default run. It runs under its own tags. An enforced package runs once, in the coverage pass of the apicover naming check.
+  - That coverage pass needs a coverage profile. Without one, every named export reads as covered.
+  - Only violations in files that the change touched fail hard. Older debt in a touched package only warns.
+  - A failure to run is green, and downstream gates stay armed. Every fail-open branch warns.
+  - A package output keeps its tail, because `go test` writes its FAIL lines, panics and stack traces last. Complete output carries no elision marker, so the marker stays trustworthy.
+  - The documentation floor classifier drops test-only diffs, and the verdict stays WARN.
+- **Build report checks.**
+  - The removal check parses only the claim block. Prose is never parsed, because a matcher on the word "removed" blocks honest reports.
+  - A claim with an absolute or escaping path is not adjudicated. A claim that is absent and untracked, or a Git failure, fails open.
+  - A placeholder token is `UPPER_SNAKE_PLACEHOLDER`. No persona emits one, so this grammar is the only home of the rule.
+  - The persona budget check fails only when a persona document was touched and the prompts package is red. It skips when `changedPackageFloorChecks` already runs the package.
+- **Carry-forward screen.**
+  - Supersession is checked first. A dry-run merge of a change that is already absorbed reads clean.
+  - The check uses `git merge-tree --write-tree`, which is a real three-way merge that writes only to the object database. Exit code 1 is a conflict. The bare one-argument form reports clean on conflicts.
+  - A candidate that is not landable is either superseded or a conflict. Calling a conflict "landed" drops overlapping work in silence, so supersession is screened again.
+  - A conflict routes to the debugger and never short-circuits.
+- **Composition ladder.**
+  - A composed-tree gate decline falls back to a full re-audit at all three trip sites (rung 0, rung 2 and the identity carry-forward).
+  - The rung-2 reviewer is trusted only when its resolution keeps the audited patch-id. A language-model merge is verified, never trusted. An unknown verdict value fails closed.
+  - `compositionPatchID` and `CompositionVerdictInput` mirror the ledger adapter, which core cannot import.
+  - `WithCompositionGateRunner` takes a function that returns statuses and output tails. The orchestrator field keeps its status-only map, and the option projects statuses and hands the full outcomes to the per-call sink.
+  - The snapshot and the gate runner and the verdict writer must all be bound for the fast path. A partial binding is not wired.
+- **Continuation (salvage and resume).**
+  - Salvage snapshots use a fixed committer identity, so preservation never depends on the git identity of the host.
+  - A snapshot stages everything that the run produced, with `add -A`. The staging discipline of a declared manifest applies to ship binding, not to salvage.
+  - A clean worktree is idempotent and returns HEAD. A failed merge of the base is aborted and returned. Stale code never reaches Build. A cancelled context must not leave an unresolved merge in preserved work.
+  - Only a snapshot that the screen classifies as Clean is stamped. AlreadyLanded has nothing to resume. Conflict belongs to the debugger path.
+  - Findings come from `audit-fail-reason.json`, which carries the actual reasons. `failure-digest.json` is only an identity shell. Reasons render as lines, not as escaped JSON.
+  - Findings are cut at the last line break inside the budget. A byte cut can land inside a rune or leave half a finding. An unreadable findings file warns loudly, so "no findings existed" differs from "the manifest points at the wrong path". The continuation still adopts, because the work matters more than the notes.
+  - A declined continuation releases its registry binding. If the binding stays, it outlives its lineage, and the out-of-band check of the defect-ledger gate fails every later lane on that scope. Only the orchestrator releases. A binding for another ancestor cycle is untouched. A failed release leaves the binding, so the next lane declines again.
+  - A lane whose scope came from the wave planner has no inbox item. Its manifest is also registered under each pinned todo id. A blank id is skipped, because `materializeLaneScope` splits an empty scope into one empty string. Every failure is a WARN, because salvage bookkeeping never fails cycle finalization.
+  - Adoption runs right after triage, when this cycle's claims exist on disk. A failure before seeding keeps fresh provisioning. A failure after seeding stops the cycle and preserves the worktree.
+- **Contract escalation.**
+  - Escalation triggers on the gate's own consecutive-block count (`contractEscalateAtBlock`), not on a local ordinal. The breaker is one global file, so an aborted cycle leaves it hot.
+  - Block identity is the set of violation codes in the reason. Two blocks are one defect when their code sets intersect. When a block yields no codes, identity falls back to the fingerprint-normalized reason of the blocker breaker.
+  - The rule is "prior reason known and different suppresses". It is never "equal escalates", because a hot breaker can start a ladder at block 2 with nothing to compare. The zero value reports true.
+  - The code pattern is narrow (no spaces), so bracketed prose in a message cannot fake a code.
+  - `contractArtifactDetermined` is an allowlist and fails closed. A repair that deletes a stray copy leaves the watched artifact byte-identical, so an unchanged hash is not proof of inaction. It has no production caller yet. `TestContractArtifactDetermined_CodesMatchDeliverableVocabulary` keeps its codes equal to the deliverable vocabulary, because `internal/deliverable` imports core.
+  - The salvage retry runs only when no other CLI family exists. It adds no dispatch and consumes no extra correction, so the breaker count is untouched. A remediation from the gate replaces the clause that forbids edits to other files, because a remediation exists for violations whose fix creates something.
+  - A demotion is staged as an intent, never written to `.evolve/inbox`. A write in mid-flight races `inboxmover.Claim` and can revive a claimed item. `recurrence.ApplyBoundary` is the only sanctioned inbox writer. The ledger entry keeps `salvage_attempted` beside `escalated`. A ledger or staging failure never changes the outcome. The intent weight comes from policy, with a compiled default when the load fails.
+  - A demotion is reported even when a later gate in the chain rejects the same deliverable.
+  - The universal fallback CLI equals the llmroute default. `TestUniversalContractFallbackMatchesLLMRouteDefault` pins it.
+- **Correction ladder (salvage rung).**
+  - Salvage relocates only into the workspace or `<ProjectRoot>/.evolve`. The basename check bounds the file name and this bounds the directory, so a faulty verifier cannot make salvage write elsewhere.
+  - `withinRoot` refuses an empty root. Without that rule, a missing `ProjectRoot` can admit every path in the tree as a destination.
+  - The search order is worktree, workspace, then cwd. A phase that writes source most likely misplaced its report in the tree that it edits. A file is relocated first, by an atomic rename, and the destination is verified after.
+  - A candidate must be a regular file (lstat, no symlink), non-empty, no larger than 1 MiB and fresh. An unknown phase or a reject that is not shaped like an artifact does nothing.
+  - The evidence digest has kernel-verified facts only: names from `git status` and the original path of a stray. `gitStatusNames` keeps stdout untrimmed, because the first porcelain line starts with a status column.
+
+### Cycle driver rationale (dispatch, correction, closeout, covering tests)
+
+- The covering-tests corpus (`covering-tests.md`) removes the whole-repo Grep of test-amplification. The corpus must be on disk or announced. `ensureCoveringTests` closes the resume-past-build hole. `writeCoveringTests` runs only on a fresh `PhaseBuild` completion.
+- Derivation of the corpus is fail-open. A corpus already on disk is a silent no-op. A truncated corpus warns on stderr, so a trimmed corpus is never taken for a complete one. `renderCoveringTests` is the single source of the omitted count.
+- `sanitizeCorpusPath` replaces backticks and newlines. It does not escape them. The path set comes from the worktree diff, so it is attacker-influenced. The phase agent treats the file as AUTHORITATIVE. Replacement keeps the byte-cap arithmetic exact (one rune in, one rune out).
+- `recordCrossArtifactInvariants` is advisory, best-effort and loud. A write failure warns and is ignored. It runs before the verdict-coherence floor. A finding can then be read beside the floor decision and never changes it.
+- `finalizeOutcome` credits `SHIPPED_VIA_BUILD` only from the ship latch of the cycle (`CycleState.Shipped`). `latchShippedState` sets it after the deliverable review approves. Movement of main HEAD is never evidence, because a sibling fleet lane moves HEAD all the time. The latch lives in the checkpoint, so a pause and resume after ship cannot lose it.
+- `teardownCycleWorktree` is the one disposal rule for fresh and resumed cycles. It prunes only spent trees. A preserved tree holds audited work that can be uncommitted. A cycle that did not complete normally also keeps its tree.
+- `evolve loop --resume` and `evolve cycle reset` reclaim the tree by its path. A missed prune costs disk. A wrong prune destroys audited work. `gitWorktree.Cleanup` refuses the project root.
+- `ClearCompletedCycleMarker` removes only a COMPLETED marker (`cycle_id <= lastCycleNumber`) that has no live lease owner. It never changes `state.json`, never archives and never writes a lesson. Those duties belong to `SealCycle` on abandon. `readLastCycleNumber` reads the raw field. A missing `state.json` reads 0, so an in-progress marker never counts as completed.
+- Dispatch treats a missing built-in or mandatory runner as fatal, because it is a wiring bug. It skips a non-dispatchable optional user phase loudly. Every phase runs with cwd set to the cycle worktree. The cwd is not write permission. The role gate, the tree-diff guard and `worktreePhase` own the write axis. A re-dispatch clears the diagnosed-FAIL explanation of the prior try.
+- The failure arms of dispatch run in a fixed order. All-families quota exhaustion (exit 85) comes first. It checkpoints a resumable pause and spends no more tries. Artifact backfill (exit 81 only) comes next.
+- Then the optional-phase infra skip, which gives a WARN and never applies to a floor or mandatory phase. Then ship-error recovery, with bounded depth. An integrity breach falls through to the abort. The post-ship observer skip comes last. It accepts any error shape, but only after ship has landed.
+- Every degrade stays in failure-learning and the ledger. An unparseable verdict is fatal to the cycle only for a floor or ship phase. Dispatch records the outcome before the failure-learning retro, so the timing record stays in order.
+- `countDispatch` (`dispatch_attempt.go`) sets `PhaseRequest.Attempt` before each launch of a phase in the cycle. The launches are the first dispatch, an infra relaunch, a contract correction, a remediation round and a retried evaluate member. So two correction rounds of build write `attempt` 1, 2 and 3 in `llm-calls.ndjson` (ADR-0142 L0, [retry-ladder §6](../retry-ladder.md#6-the-try-record)). The members of a parallel evaluate batch are different phases that dispatch at the same time, so a mutex guards the count. A resumed run keeps one count for all its iterations and its review gate corrections, until a new process restarts it at 1. Pinned by `TestDispatchAttempt_AResumedCorrectionContinuesTheCount`, `TestDispatchAttempt_AResumedRunCountsItsCorrectionsAfterTheResumedDispatch`, `TestDispatchAttempt_EveryPhaseOfAResumedRunSharesOneCount`, `TestDispatchAttempt_ARemediationRoundIsTheNextDispatchOfTheGateAndTheBuilder`, `TestDispatchAttempt_AnEvaluateMembersInfraRelaunchIsItsNextAttempt`, `TestDispatchAttempt_TwoCorrectionRoundsAreAttemptsOneTwoAndThree`, `TestDispatchAttempt_AnInfraRelaunchIsTheNextAttempt` and `TestDispatchAttempt_ParallelEvaluateMembersCountWithoutARace`.
+- A build that the review gate rejects after its corrections is recorded as a FAIL with the `BUILD_DELIVERABLE_REJECTED` diagnostic (`rejectedOutcome`, 2026-10-21). The message is the abort reason. Before, the entry kept the PASS of the builder and carried no code. Then the retro's PASS was the last entry, and the cycle classified as system-level, so the item was released without a charge. A rejection of another phase keeps its uncoded outcome. Pinned by `TestReviewWithCorrections_ABuildRejectedAfterItsCorrectionsRecordsACodedFail` and `TestReviewWithCorrections_ARejectedPhaseOtherThanTheBuildKeepsItsUncodedOutcome`.
+- `reviewWithCorrections` has a third exit, the proven blocker ([blocker-exit.md](../blocker-exit.md)). Before each correction, `provenBlocker` gives the `BLOCKER` defects of the verdict and the floor failures to `BlockerProver`. A proof ends the cycle as FAIL with the reason `blocked-needs-console` and the `BLOCKER_ROUTE` diagnostic, and the item goes to the console.
+- `reviewWithCorrections` has a fourth exit, the predicate reroute (`predicate_reroute.go`, the cycle-1761 shape). In cycle 1761 a predicate that TDD wrote in `go/acs/cycle<N>/` was unsatisfiable: its allow-list excluded the explanation document and the eval that the pipeline requires. Build may not edit that directory, so two Build corrections met the same failure and the cycle sealed FAIL.
+  - The loop keeps the `./acs/cycle<N>` failures of this cycle (`acsPredicateFailures`) at each real Build re-dispatch. The salvage and live-fix rungs do not count, because they re-review the same result. After the re-dispatch, `predicateDefectRepeats` compares the new failures with the kept ones. An identical list routes the cycle to TDD, once for each cycle (`maxPredicateReroutes`).
+  - `samePredicateFailures` compares the identity of each failure (`predicateFailureIdentity`). It drops the test durations, the `FAIL<tab><pkg><tab><time>` and `ok` summary lines and the `=== RUN` lines. It also drops the cut first line of a floor tail that starts with `…`. Two `go test` runs of one failing predicate thus compare as the same failure, and a changed assertion line does not (`TestSamePredicateFailures_RealGoTestOutputOfTwoRunsIsTheSameFailure`).
+  - A remediation builder fix never reroutes (`TestMaybeRemediate_ARepeatedPredicateFailureOfABuilderFixNeverReroutesToTDD`). A resumed Build keeps the corrections of today: `reviewResumedDeliverable` has no reroute.
+  - `routePredicateDefectToTDD` records the Build outcome with the reason, stores the failures in `CycleState.PredicateRepairBrief`, schedules TDD and returns `loopContinue`. `reviewAndGuard` still runs the post-review guards (the main-tree diff guard) on the rejected Build, and then the loop dispatches TDD next (`TestBuildFloor_TheRejectedBuildOfAReroutePassesThePostReviewGuards`). `seedAuditRepairContext` gives the brief to the TDD dispatch as `predicate_repair_brief`. Each TDD dispatch, also on resume, clears it (`consumeDispatchFlags`).
+  - A test-audit finding in `acs/cycle<N>` of this cycle routes to TDD at the first rejection, with no repeat needed. `tddOwnedFailures` is the one function that answers what only TDD can fix. It returns the predicate failures and the test-audit lines.
+    - `testAuditLinePackage` reads the package of a floor line, and it shares its wording with `testaudit.MissingRowPackage`. The package check is an exact match with the `acssuite.CyclePackage` of the cycle.
+    - `rerouteOpen` is the one test of a free slot. `tddReroute` gives the brief and the reason of the cause that fired.
+    - Pinned by `TestBuildFloor_ATestAuditFindingInACyclePredicateFileRerunsTDDWithTheFindingAtOnce`, `TestBuildFloor_AMixedRejectionBriefsTDDWithOnlyItsOwnLines`, `TestBuildFloor_TheTestAuditRerouteIsSpentOncePerCycle`, `TestTddOwnedFailures_OnlyThisCyclesPredicatePackage`, `TestTddReroute_NamesTheCauseThatFired`, `TestRoutePredicateDefectToTDD_RecordsTheReasonOfTheCauseThatFired` and `TestTestAuditFailures_TheRealRatchetFindingInACyclePredicatePackageIsTDDOwned`.
+  - A predicate failure that changes between rounds stays at Build. The second reroute of a cycle falls back to the Build corrections of today.
+  - Pinned by `TestBuildFloor_Cycle1761ARepeatedTDDPredicateFailureRoutesToTDDNotBuild`, `TestBuildFloor_APredicateFailureThatBuildMovesStillCorrectsAtBuild`, `TestPredicateDefectRepeats_OnlyAnIdenticalPredicateFailureOfTheMainBuildDispatchOncePerCycle` and `TestSeedAuditRepairContext_OnlyTDDGetsThePredicateRepairBrief`.
+- `BlockerProver` (`blocker_proof.go`) is phase-agnostic. It takes a `BlockerCase`, and the caller gives the `Explainable` function. The build caller (`build_blocker_exit.go`) accepts only the cover-strict and ACS predicate failures. One refused claim or one unexplained failure keeps the rounds, and `ORCHESTRATOR_BLOCKER_REFUSED` records it.
+- `HandoffReviewer` (`handoff_reviewer.go`) checks the handoff ledger of the pair that ends at the `tdd` and `build` boundaries ([phase-handoff-contract.md §5](../phase-handoff-contract.md#where-the-check-runs-h8)). The console injects the check function, and the reviewer adds a `check` record to `handoff-<pair>.json`. At stage `shadow` it always approves. At stage `enforce` it rejects with the unmet ask ids and the failed evidence, or with `ReviewResult.ProvenBlocker`. `provenBlocker` and the resume review route `ProvenBlocker` through the same exit (`recordProvenBlocker`). `HandoffReviewerWired` reports the reviewer in the chain.
+- **One outcome for each declared blocker (`blocker_outcome.go`).** `provenBlocker` returns a `BlockerOutcome`: `NoClaim`, `Routable`, `Unroutable`, `Incomplete` or `Refused`. `blockerRoundsDecision` is the one place that decides what an outcome does. Only `Refused` sends a correction, and only then does the directive carry the claim. `Routable`, `Unroutable` and `Incomplete` end the rounds. Pinned by `TestBlockerRoundsDecision_OnlyRefusedSendsACorrectionWithAClaimOnIt`.
+- **The predicate base of a resumed Build entry (`predicate_snapshot.go`).** The resume loop chooses `keptPredicateBase` for its first entry and `sealedPredicateBase` for each later Build entry. Two journeys pin that choice: `TestResumeJourney_AReentryAfterAuditRepairSealsItsOwnTreeThroughTheLoop` and `TestResumeJourney_ARebaseSplitKeepsTheLastSealedBaseThroughTheLoop`.
+- **Each text is a `blockerStatement`.** A statement has a fact and a next step. Its text is the fact, then `Next:`, then the step. `Unroutable` text names the source of the committed set (`consoleRouteChoice`). `Incomplete` text says that the cycle ends with no charge. It also says that the resume batch stops, and that a new batch seals a new base.
+- **Four kinds of `Refused` statement.** A `Refused` statement is one of four kinds. These are a failed claim, a lane edit of the predicates, a failed git read and a partial proof. Pinned whole by `blocker_signal_test.go`.
+- **The refusal reaches each directive once.** Both correction loops wrap the directive after `preferDigest`, in `withBlockerRefusal(preferDigest(plain, req), refusal)`. So a raised re-entry at `enforce` and a salvage retry hold the text. The digest budget cannot cut it.
+- **The last round.** The signal is emitted when the directive is sent. On the last round, `rejectAfterCorrections` emits the last-round text. It does this after `floorResidualAuditFix` declines. The delivered branch emits its own text.
+- **The bound on `Incomplete`.** The sequential loop calls `RunCycle`, which cannot return `Incomplete`, so the consecutive-FAIL breaker does not see it. Only the resume path ends this way. There, the exit 2 of the resume batch stops the run, and the auto-resume limit of a lane bounds a repeat. `Unroutable` is a proven blocker, and the retry ceiling bounds a repeat.
+- **A hand-off with no route.** `sealHandedOff` emits `ORCHESTRATOR_HANDOFF_NO_ROUTE` when the committed set has no single item. The text puts the source and the steps first and the hand-off reason last, because a signal reason has a limit of 512 runes. All four call sites use this one function.
+- The floor notes (`floor_blocker_notes.go`) list the uncovered blocks of a cover-strict failure. A note marks a protected file and a dead `json.Marshal` error return. The prover reads these lines as evidence, so the note file is on the protected-surface manifest.
+- `reviewWithCorrections` spends rung budget or ends on every iteration, so the ladder is finite. Salvage needs a breaker-neutral verifier. The `live_fix` rung is decided but dormant, because `NamedREPL` is false until the session-request plumbing lands. Its `continue` is safe, because the rung budget is already spent.
+- CLI-family escalation fires on the second consecutive block. The block must have the same defect identity as the previous block (`contractBlocksShareIdentity`). A remediation rejection from evalgate uses the correction ordinal in the cycle, because evalgate keeps no breaker.
+- Escalation and the structured re-prompt are disjoint. The ladder restores the temporary routing and directive when it ends. Corrections skip the bridge-timeout retry ladder. A non-canonical correction result aborts.
+- The self-SHA re-pin after a successful build uses the provenance-gated primitive and fails open. The ship gate stays the backstop. The new-package graduation check aborts the build phase on purpose, unlike the WARN-only self-check. It runs after the pre-review normalize.
+- Retro and debugger successors are decision-driven. `scheduledNext` carries them, and dynamic routing must not override it. The audit-FAIL disposition is decided at the audit chokepoint from the failure class that the audit declared.
+- `maybeRemediate` never remediates a judgment or control phase (`remediationDenied`). A builder re-roll against an LLM verdict is a gamed verdict. The fix dispatch keeps write access, because a fenced builder loses its fix.
+- It runs under its own routing profile and is recorded under its own label. The re-run gets a fresh timing window and the same reviewer. The directive names the artifact file from the phase-contract registry. It does not use the `<phase>-report.md` convention.
+- `postScoutReplan` fires once per cycle, after the scout handoff is recorded. It cannot widen the run-set or bypass the spine. It re-plans only on a material divergence from a measured trigger. It caps the depth and escalates at the cap. A failed re-plan does not use a depth slot.
+- It validates the RAW plan before the floor clamp. A clamped plan has no unknown phase left to record. It always clamps to the integrity floor, so a re-plan cannot weaken ship. The shadow stage records `phase-replan.json`. The advisory stage swaps the plan.
+- `selectNext` never second-guesses an authoritative `scheduledNext`. A spine-gate fail-open is recorded with the anchor from the signals that the gate blocked on.
+- `cycleRun` fields that change inside the loop are reference types or reached through `&cr.*`. The exit defers of `RunCycle` then see late values. The phase timings are composed once, at a single flush point. The abnormal path flushes before the dossier is built. The normal path builds the dossier first.
+- `defaultMaxPhaseIterations` guards against a transition cycle. `recordChokepointEscape` records the escape through the outcome chokepoint, so the cycle classifies as explained.
+- `recordFloorVerdictFailure` feeds failure-learning on the success path for a floor-phase FAIL. It persists to `state.json` at once. Several abort branches of the live loop and of resume return before the final write. An in-memory append is lost and the invisible-retry storm returns. It does not run retro, because the state machine already routes FAIL to retro. Both call sites share one implementation.
+- `finalizeCycle` runs in a fixed order. First the verdict-coherence floor, which reports a system failure and self-heals a clean-exit late write. Then the lost-landing floor, which keys on the own ship artifacts of the cycle. Then the silent no-ship warning and the throughput record. Worktree preservation comes last. It must follow `finalizeOutcome`, because it reads the final verdict.
+- A preserved worktree is snapshot-committed, and its continuation manifest is stamped, while the tree is live. The carryover order is memo merge, prescription merge, then triage-dropped retirement. It lives in `carryover.Closeout`. `TestFinalizeCycle_RetiresTriageDroppedCarryover` pins it.
+
+## Core file group 6 rationale
+
+The reasons that the comments of the routing-dispatch, state-machine, safety-invariant, ship-recovery, worktree, run-workspace, signal, task-contract and verdict files carried. The code and the tests state the what.
+
+- **Routing and dispatch.**
+  - A nil plan (static spine, no advisor) counts as ship-intended, so early exit is never taken without an explicit advisor decision.
+  - A router-proposed phase string that is neither a built-in nor in the catalog resolves to the empty phase, and `enforceNext` declines it.
+  - A user phase is legal only if it is optional and makes forward progress in `cfg.Order`. The router proposes only the next runnable optional. `SpineSatisfiedUpTo` independently guards the mandatory anchors, so an optional insertion can neither skip the spine nor reach ship illegitimately.
+  - Minted phases are registered into three live-read structures: the runners map (dispatch), the catalog (recognition) and the routing config (order, triggers, enable). The runner-collision check gates all three splices, so a name already in the runners map is left wholly untouched and never half-registered. `Catalog.Merge` keeps the built-in on a name clash. The trust-kernel clamp runs inside the injected registrar, so a rejected config is a loud skip and never a registered dead phase. `ApplyUserRouting` extends `cfg.Order` in place, and the mid-cycle `RouteInput` copies inherit that order intentionally. A nil plan, registrar or mint list is a no-op.
+  - `nextInOrder` assumes `cfg.Order` is the complete registry order (`applyRegistry` appends every registry phase), so a built-in successor is present whenever a registry is loaded.
+  - The core and router vocabularies differ on purpose: core says `retro`, the registry says `retrospective`. `retro` is the serialized identity in `state.json` and the ledger, pinned by `cyclestate.TestPhaseConstants`. So the converter stays and the rename does not (ADR-0060, ADR-0058).
+  - The registry key rule is owned by `phasecontract`. A second copy here is how an alias added on one side silently ungated a phase on the other (ADR-0100).
+  - Recall for the advisor plan is best-effort: a knowledge-base read error never blocks planning. No knowledge base or no failure history yields the legacy no-recall result. A failure with no matching lesson is the novel-failure signal.
+  - `resolvedShipFloor` takes the configured floor, else the router default `{tdd, build, audit}`. The router self-seals the non-removable evaluator either way, so a floor that reaches ship without audit is never returned.
+  - A phase that declines its SELECT slot (`phasespec.CatalogOnDemand`) stays installed and dispatchable and is named in the on-demand index line. Declining costs discoverability of metadata, never of existence. Control phases (ship, retro, memo, debugger) are kernel-managed and never advisor-composed. Card order follows the registry order, which keeps the prompt cache-friendly.
+  - `entriesFromRecords` is inlined here because exposing it from `failureadapter` is an import cycle. The backfill artifact filename comes from `phasecontract.ArtifactFilename`. The agent's own deliverable contract is projected from it.
+- **Run identity and lease.**
+  - `stampingLedger` is installed once at construction. The per-run id flows through an atomic value and never through a write to the orchestrator's ledger field.
+  - An interface store is a two-word write, so an observer that reads it concurrently can race. An empty id stamps nothing.
+  - The run id is a ULID, so lexicographic order follows time order. `crypto/rand` does not fail on supported platforms. A zeroed entropy tail still yields a valid time-ordered id and not a panic.
+  - `RunIDFromWorkspace` is the single resolver for out-of-process ledger writers. It fails soft: an unresolvable id returns the empty string and the caller omits the field. The fail-closed half belongs to ship, which refuses to bind an unstamped entry. A missing `run.json` is legitimate (standalone dispatch outside a cycle); any other read error is a real fault.
+  - The run-state mirror is symlinked into the cycle worktree, so guard hooks inside it read the run's own state. Under concurrent runs the global `cycle-state.json` holds whichever run wrote last.
+  - Every writer that reads then changes the global file serializes on the `cycle-state.json.lock` sidecar (ADR-0049). The workspace path is a projection of `paths.RunWorkspace` (ADR-0103).
+  - The lease heartbeat cadence is half the TTL, so a reader always sees a heartbeat younger than the TTL while the writer lives. `leaseRefreshInterval` returns `runlease.DefaultTTL / 2`. `cyclerun.go` and `resume.go` pass it to `startRunLease`.
+  - The first write completes before `startRunLease` returns. Thus a gc pass that snapshots liveness after `RunCycle` began never sees the run unleased.
+  - A failed write warns and falls back to run-state liveness. It does not abort the cycle.
+  - The run directory is created here because `runlease.Write` needs it for its temp file. Stop is wrapped in `sync.Once`, so a second call cannot close a closed channel.
+- **Safety invariants (ADR-0060, ADR-0058).**
+  - The legality graph lives in config, so the floor's non-gameability cannot rest on a hardcoded graph.
+  - The validator quantifies over graph roles (mandatory anchors, verdict branches) and never over phase names. An operator can rename any phase without weakening the floor.
+  - Branch targets must be known legal successors: config selects among legal edges and never invents one. A config spine must join known phases by legal edges, because `Next` walks it without re-checking `CanTransition`. An unresolvable `legal_successors` entry is reported here because `legalGraphFrom` drops unknown names.
+  - A mandatory phase's verdict gate may accept only shippable verdicts. The gate check applies only when the catalog describes a mandatory phase, so synthetic test catalogs are not falsely flagged. A stranded mandatory anchor is a silent floor hole.
+  - Every start-to-ship path must cross a floor evaluator. The check deletes the whole evaluator set and verifies that ship becomes unreachable.
+  - If `start` itself is an evaluator, the avoid-walk is empty. That is correct: `start` is on every path and dominates the sink.
+  - Seeding `start` unconditionally falsely flags a direct start-to-sink edge.
+  - The start node is found structurally (in-degree zero), so a renamed start phase is still found. Ties go to the lowest-sorted name for determinism.
+- **Transition kernel.**
+  - The linear spine is `start`, optional `intent`, `scout`, optional `triage`, `tdd`, `build`, `audit`. Audit PASS or WARN goes to `ship` and the other verdicts go to `retro`. `retro` goes to `tdd` (retry), `ship` (recovered) or `end` (block), as decided by the orchestrator through the failure adapter. `ship` goes to `end`.
+  - The canonical spine literal is not `cfg.Order`. `cfg.Order` interleaves optional insertions that the static spine skips.
+  - `audit` is on the spine so `build` to `audit` resolves. The spine walk never takes its own successor, because `Next` intercepts it in the explicit switch.
+  - Config drives transitions where it declares them. The literal tables are the byte-identical fallback: no catalog, no `on_pass`/`on_fail`, an empty spine or an empty legality graph all degrade to the literals.
+  - `legalGraphFrom` spans the sentinels (`start`, `end`, `debugger`) that the registry phase list does not.
+  - `CanTransition` is structural legality; `CanTerminateEarly` is the semantic permission for the guarded scout and triage edges to `end`.
+  - `effectiveOrder` here falls back to `cfg.Mandatory`, unlike `router.effectiveOrder`, whose fallback is the router's canonical order.
+  - A gate with a config entry but no Go digest reader fails closed, so it forces the reader to be implemented. An anchor with no digest slot counts as present.
+- **Ship recovery.**
+  - Contention-class ship codes (every `AUDIT_BINDING_*` code and `GIT_FLEET_REBASE_NEEDED`) mean a sibling lane moved main between audit and ship, not a defect in this lane. Their budget is `max(maxRecoveryDepth, fleetWidth+1)`: each sibling can bump HEAD once, plus one clean pass. Every other code keeps the constant. A non-positive width means solo.
+  - The fleet width comes from the cycle request's env overlay and deliberately not from `os.Getenv`. `CycleRequest.Env` is the per-lane contract, so siblings cannot leak width into each other.
+  - The backoff is fully jittered over a linearly growing window, capped well under a lane's phase budget. A fixed backoff re-collides siblings that hit the same HEAD-moved error in lockstep.
+  - Nanosecond-granularity draws make identical durations astronomically unlikely.
+  - After the debugger resolves a fleet-rebase conflict, the worktree still sits on the base the ship diverged from. The debugger's target then only rediscovers the divergence one phase later.
+  - Inside the budget and after the backoff, the resolved tree is carried as a commit, rebased onto main and pended again.
+  - Then it is routed like any rebased change: carry, rebind, or a Build that re-authors.
+  - An upstream re-run that the debugger asked for still happens on the rebased tree.
+  - A tests-first request yields to the route. The explanation contract refreshes after TDD against a binding that the route has just moved.
+  - A surviving conflict, an unfinishable rebase or a spent budget ends the cycle, on stderr and in the Signal Center.
+  - The re-entry has no checkpoint of its own. An interrupted re-entry leaves a carrier commit that keeps the change intact, and the resume heal finishes it.
+  - The carry commits tracked state only (a resolution edits tracked paths and ship stages by manifest) on the fork point. The branch's earlier commits stay reachable from the reflog only, and every downstream check recomputes the fork point and tree instead of naming them.
+  - Pending the rebased change is a soft reset of the carrier onto the commit it sits on: the shape Audit binds and ship commits. After a clean replay that commit is the new base, after an aborted one the audited base.
+  - `gitFn` is the humble-object seam for `rebaseWithDerivedRegen`: production passes `gitCapture`, tests inject a fake. The replay loop is bounded by `maxRebaseContinueSteps` so a pathological rebase cannot spin forever.
+  - `Code*` and `Stage*` constants re-export the `shiperr` vocabulary; the ship stages and the failure identities are grouped by stage.
+- **Signals and ledger.**
+  - A nil Signal Center is the null object for tests and the two pinned secondary roots; the production composition root always passes one. The listener is O(1) and never emits or decides.
+  - `emitCycleClose` ends the stream with `system.failure` first when the closeout attached one, then `cycle.sealed` with the final verdict. The caller passes its own name so the callee never asserts the caller's identity. A quota pause is a resource event: resumable, never terminal evidence.
+  - `gateCorrection` is a parameter object because adjacent bools at a call site can swap silently. The correction ordinal has one home, the `correction` field (ADR-0101).
+  - The throughput recorder may mutate state in place because the orchestrator writes state immediately after. A nil recorder keeps the seam inert, and a replayed closeout must not observe the same cycle twice.
+- **Verdict and failure floor.**
+  - `VerdictReason.Taxonomy` is the source, failure-mode, consequence triple, parallel to `ShipError.{Stage,Code,Class}` so the codebase converges on one error vocabulary. Summaries are clamped by runes and never by bytes, so a non-ASCII message cannot be cut into invalid UTF-8 in the ledger.
+  - The floor-fail reason file is forensic only: it is deliberately not read by `detectVerdictIncoherence`, so the file cannot forge or suppress a floor decision. The authoritative carrier is orchestrator memory. A reason is reset at every dispatch of the phase so a re-dispatch never inherits a superseded attempt's explanation.
+  - `detectVerdictIncoherence` is the ADR-0072 Go floor. It reads the cycle's own on-disk phase artifacts.
+  - It fires regardless of orchestrator judgment or `strict_audit` when a recorded FAIL or WARN sits beside green evidence.
+  - The resumable quota-pause path enforces the infra-systemic category, not this function.
+- **Task contract.**
+  - The contract preamble lives in one place so it cannot drift between the tdd, build and audit prompts, which render only the heading. Both dispatch surfaces call `seedTaskContract` with the same persisted inputs, so crash-resume composes the same block.
+  - The bound task ids are the lane pin when present, else the triage decision's `top_n`, minus the decision's deferrals. The markdown `## top_n` of `triage-report.md` is never the source: it is prose in triage's working-id namespace, where decomposition sub-ids are the documented norm.
+  - A pair from `fleet_scope_paths` wins over the scope-path resolver. A malformed pair places nothing, and a member that neither source can place renders as an unresolved line and is never dropped. An unreadable record is a loud line, and sanitization is disclosed.
+  - The predicate inventory is a `go test -list` run, so it is deterministic. A missing package, a compile failure or an empty package is reported in the note and never hidden. On a failed listing only the tail of the compiler output is carried, because the verdict lines are there.
+  - Recall memory reuses the durable corpus on both dispatch paths and deliberately persists no second mutable summary. Provenance stays visible even when a lesson is shortened.
+  - `seedDeliverableRoot` serves kind-declaring phases whose prompts carry no Task Contract block. Document cycles are judged by the authoritative kind from triage's report header.
+- **Build budget.**
+  - Size scaling is an upgrade on evidence and never a guess. A digest failure, an unknown size or a triage that has not completed yet gives 1.0.
+  - It scales the Build correction ladder only. Audit and adversarial phases keep theirs.
+  - The result rounds half-up, is clamped to the policy ceiling and never shrinks the ladder.
+- **Stale marker auto-seal.** Without a lease naming the owner the owner cannot be proven dead, so the unfinished-cycle guard decides and the cycle is not torn down. Liveness is pid-based, not heartbeat-age based.
+- **Workspace guard.** `lane-scope.json` is provisioned by the fleet supervisor before the cycle runs: pre-phase by design, not pollution. A genuinely polluted directory is archived whole, pin included, and the env snapshot re-materializes the pin for fleet lanes.
+- **Worktree provisioning.**
+  - Dirty paths of a reused worktree (tracked-modified and untracked, file-granular with `porcelain -uall`) are quarantined under their relative layout. Then `git reset --hard HEAD` runs.
+  - That destroys nothing, because the dirty content is preserved first. Deleted-tracked paths and the old side of a rename have nothing on disk to preserve.
+  - A name collision with an earlier attempt's quarantine gets a numeric suffix, so earlier salvage is never overwritten.
+  - The alternative of cutting a fresh worktree instead is deliberately not implemented. Quarantine plus reset satisfies every acceptance criterion.
+  - A knob that chooses between two equivalent outcomes is flag sprawl. The upgrade path is a `worktree.dirty` block in `policy.json`, if a second behavior is ever needed.
+  - The salvage-snapshot subject is single-sourced and shared by the producer (`continuation_stamp.go`) and the base guard. A subject that drifted on one side silently disarms the other.
+  - The ancestry walk is bounded. Beyond the bound the guard fails loudly and does not guess.
+  - One git call classifies the walk with `%H<US>%s` lines. The unit separator cannot appear in a subject, so the split is unambiguous.
+  - A remoteless repo bases on `HEAD`. A detached or feature checkout bases on the remote tip. A current or behind main is fast-forwarded at the boundary.
+  - An absent `refs/remotes/origin/HEAD` falls back to `main`. A wrong guess fails loudly on the unknown ref at `worktree add`. It never silently bases on a stale local tip.
+  - `CreateFrom` treats an existing directory at the cycle number as a stale collision: it is recreated and never reused. The add retry sleeps through a seam so tests count sleeps instead of paying them.
+  - `WorktreePhase` (the write axis the role-gate, tree-diff guard and build-commit normalize key off) and `LeakRecoverablePhase` (an active cycle worktree exists) are distinct axes. The `Orchestrator` method forms consult the injected catalog, so a user phase counts as writing source iff its spec sets `writes_source`. The dispatch read-only fence is the complement of the same predicate, so the gate axis and the fence cannot disagree about who may write.
+  - `WorktreeProvisioner.Create` is idempotent (an existing worktree for the cycle is reused) and `Cleanup` is best-effort: a missing worktree and an empty path are no-ops.
+- **Pinned contracts that the tests carry.**
+  - The transition oracle freezes the legality graph as a trust anchor that is independent of config (ADR-0058). It must never drift.
+  - On an in-place root, the audit binding degrades to an empty worktree tree SHA, and ship then falls back to the auditor's value. This is a contract with ship.
+  - A cycle never mutates its project root, so worktree fixtures hand the orchestrator a detached worktree and not the repository itself. This is a fixture convention. No single test pins it. `TestRecordAuditBinding_InPlaceRootDegradesToNoTreeSHA` pins the related in-place case.
+  - An option that only integration-tagged tests execute needs an untagged test that names and runs it. Otherwise the apicover gate scores it false-green. This is a convention. No test pins it.
+- **Spine replay harness.** `TestSpineReplay_LocalHistory` is an operator harness that is skipped in CI. It replays a project's real `.evolve/runs` history and checks if any historical cycle trips the spine floor at enforce. Run it before widening the floor (new anchors, new gates): `EVOLVE_SPINE_REPLAY_DIR=<project-root> go test -v -run TestSpineReplay_LocalHistory ./internal/core/`.
+- **`PausedLaneScopes` lists every paused lane scope** (`lane_resume_all.go`). The rules are in [checkpoint-resume.md](../checkpoint-resume.md#resume-every-paused-cycle-at-once).
+
+## The zero-ship signal (B5)
+
+- `EvaluateZeroShip(waveShips, ceiling)` is the pure rule. It halts when the last `ceiling` waves each have zero ships. Its `Reason` states the run and the ceiling and nothing else: `N consecutive waves landed no ship (ceiling C)`. The caller adds the cycles and the next step.
+- `CollectCycleShips` and `CountShips` are gone. They counted a cycle as shipped when `ClassifyOutcome` said shipped or salvaged. That rule counted a salvaged cycle that never landed, and it read only the cycles above a floor.
+- `ResumedCycleIDs(root, from, to)` returns the ids of the cycles with a `lane.resumed` event in `[from, to)`, and it returns its read failures. `wave.ReadWave` uses it to find the members of a wave that are at or below the floor. It reads only the project stream, because a run stream is cell-writable and a forged line must not add a member. `newRootSignalCenter` writes each resume event to that stream.
+
+## Findings
+
+- **cycle 1941, wave 126 (first seen on cycle 1628): a resumed ship met a moved main, and a passed audit ended FAIL.** Inbox item `resume-does-not-refresh-a-stale-worktree-base`. Spec: [retry-hooks-and-spine-telemetry](../retry-hooks-and-spine-telemetry.md) section 1.
+  - Fact: the checkpoint of cycle 1941 resumed at `ship` with `worktree_base_sha` `df4ae9c1e`. Cycle 1942 had landed first. The ship returned `GIT_FF_MERGE_DIVERGED/precondition`, and the cycle sealed FAIL (`runs/cycle-1941/signals.ndjson`, seq 6, 2026-10-18). The console moved the audited commit onto main by hand (PR #961).
+  - Cause 1: the resume loop had no ship recovery. `resumeDispatchRetryOpts` clears `shipRecovery` (`retry_opts.go:145`), and `retryPhaseRunner` never calls that hook. The fresh loop rebases and re-verifies this error. A resumed cycle ended on it.
+  - Cause 2: the ship chooses its error code from the process environment. The landing returns the transient `GIT_FLEET_REBASE_NEEDED` only when `EVOLVE_FLEET=1` (`landing_intent.go:166`, `landing/integrate.go:48`). `evolve loop --resume` runs outside the fleet. It got the precondition code, which the router sends to the debugger.
+  - Why no guard caught it: every checkpoint writer stores an empty `gitHead` (`checkpoint.go:159`, `:168`, `:183`). `LoadResumeState` skips the HEAD check for an empty value (`resume.go:185`).
+  - Decision: the resume loop hands a ship error to the recovery ladder of the fresh loop. It then reroutes its cursor to the phase that the ladder picks (`recoverResumedShip`, `resume_ship_recovery.go:11`, called at `resume_execution.go:166`). This ladder already rebases a fleet lane at ship.
+  - Decision: the landing code `GIT_FF_MERGE_DIVERGED` becomes `GIT_FLEET_REBASE_NEEDED` when the checkpoint base is strictly behind `main` (`staleBaseAsRebase`). The base must be an ancestor of `main`, and `main` must not equal it. A divergence at the tip of `main` keeps its code. A collider refusal keeps its code. A base that `main` does not hold keeps its code. A divergence from a branch other than `main` keeps its code.
+  - Decision: the original code stays in the debug map as `original_code` (`shiperr.OriginalCodeKey`). The key is on the signal whitelist, so the `ship.error` line keeps the code that the landing returned.
+  - Audit binding: after the rebase, the ladder routes to Ship only with a proof that the tree is the audited tree. The proof is the identity rebind or a composition verdict. Otherwise it routes to Audit or Build. Ship also refuses a tree that differs from the audited tree (`AUDIT_BINDING_TREE_MISMATCH`). No path ships a changed tree on the old audit.
+  - Rejected, a refresh at resume time: a checkpoint before the ship holds pending files. The unwind, rebase and pend steps exist only for the shape that a failed ship leaves. A peer can land between the refresh and the ship, so the ship must recover in any case.
+  - Rejected, a read of a resume key in the landing: no code read the key, and X18e deleted it. A reader adds a protocol key, and the ship must then know about resume. The core already holds the base and can test the ancestry.
+  - Rejected, `GIT_FLEET_REBASE_NEEDED` for every non-fleet divergence: it changes the fresh non-fleet cycle, which this item does not cover.
+  - Limits: the budget is `shipRecoveryBudget` for a contention code. It is the larger of `maxRecoveryDepth` (2) and the fleet width plus 1. `evolve loop --resume` does not run in the fleet, so its width is 1 and the budget is 2 for each resumed run.
+  - Limits: a rebase conflict routes to the debugger. The resume loop has no debugger re-entry, so the cycle ends with the ship error and the worktree stays. A checkpoint from before Build still builds on the old base. It pays one re-audit after the rebase.
+  - Decision (2026-10-20, the gap that the inbox triage found): a resumed cycle that ends on a stale base ends with the converted error. `recoverResumedShip` returns the error that `staleBaseAsRebase` made, and the resume loop records and returns it (`resume_execution.go:166`).
+    - Before, the loop returned the raw error. A spent budget or a rebase conflict on a base behind `main` then aborted with `GIT_FF_MERGE_DIVERGED` in `abort_reason`.
+    - The abort reason now names `GIT_FLEET_REBASE_NEEDED`, and `original_code` keeps `GIT_FF_MERGE_DIVERGED`. The cycle still ends FAIL. A divergence that is not a stale base keeps its raw code.
+  - Pinned by `TestRunCycleFromPhase_AShipRefusedOnAStaleBaseRebasesAndReAuditsBeforeShipping`, `TestRunCycleFromPhase_AnExplanationCycleOnAStaleBaseRebindsAndReAuditsOnTheNewBase`, `TestRunCycleFromPhase_ASpentBudgetOnAStaleBaseAbortsAsARebaseNeedNotADivergence`, `TestRunCycleFromPhase_ARebaseConflictEndsTheCycleInsteadOfDispatchingTheDebugger`, `TestRunCycleFromPhase_ADivergenceThatIsNotAStaleBaseEndsTheCycle`, `TestRunCycleFromPhase_ABaseEqualToTheTipOfMainKeepsTheShipError`, `TestRunCycleFromPhase_AColliderRefusalIsNotRebased`, `TestRunCycleFromPhase_ARebaseThatProvesTheAuditedChangeShipsWithoutAReAudit`, `TestRunCycleFromPhase_TheShipErrorSignalNamesTheCodeTheLandingReturned`, `TestBaseBehindMain_OnlyAPinnedAncestorOfMainCounts` and `TestBaseBehindMain_WithNoWorktreeNeverRunsGit`. The landing keeps `cycle_branch` in its debug map (`TestCheckFastForward_DivergedNonFleet_PreconditionFFMergeDiverged`), and `staleBaseAsRebase` tells a collider refusal from a landing divergence by that key.
+- **The resume identity check restated the activation belt** (inbox item `explanation-identity-belief-remaining-copies`, 2026-09-01). `requireResumeExplanationIdentity` compared the checkpoint to the host marker with its own table and its own leniency (`host.Worktree != ""`). The check now builds the typed binding from the cycle state, sets the authoritative cycle and workspace, and calls `explanationdocs.CrossCheckActivation`. One check stays here, because the belt cannot make it: with an active host, the cycle-state cycle must equal the authoritative cycle. Pinned by `TestRequireResumeExplanationIdentity_RejectsClearedSealedFields`, `TestRequireResumeExplanationIdentity_AcceptsAProvisionedWorktreeBeforeTheBuildSeal` and `TestRequireResumeExplanationIdentity_RejectsAZeroVersionAgainstAnActiveHost`.
+  - The old check that the cycle-state workspace equals the host workspace is not restated. The caller guarantees it. `authoritativeResumeIdentity` takes `cs.WorkspacePath` as the declared workspace and returns it. In the fleet branch it returns the checkpoint directory, and only after it has proven that the two are equal (`resume_bootstrap.go`).
+  - The leniency is not a fossil. `activateBuildExplanationContract` writes the marker without worktree and base at cycle start (`orchestrator.go`). `sealBuildExplanationContext` fills them only on the Build transition. A resume from a pre-Build checkpoint thus meets an unsealed marker, and the belt owns that rule.
+  - Follow-up: `projectBuildExplanation` is a fourth copy of the host-marker comparison, outside the three that the item named. It reads `ActivationForCycle` and compares the run id, the contract version, the worktree and the base with its own table. This change does not route it, so that the diff stays within the item. A later item routes it through the belt and keeps its `NotYetBuilt` mapping.
+- **cycles 1801, 1818, 1843: the identity proof never ran for a continuation lane** (research F2). The unwind declined for an item with `released_continuations`, the rebase replayed ship's commit, and `rebindPendingChange` returned with no proof. The log then said "not proven identical", and each cycle paid a Build and an Audit (102.8 min for the three). Pinned by `TestRecoverFromShipError_AContinuationLaneRunsTheIdentityProof`, `TestRecoverFromShipError_AContinuationLaneKeepsItsReleasedContinuation`, `TestRecoverFromShipError_AContinuationLaneWritesNoCarryShipCannotReProve`, `TestRecoverFromShipError_AContinuationLaneWhoseRebaseFailsKeepsShipsCommit` and `TestRouteRebasedExplanation_ACommittedChangeReportsTheProofSkipped`.
+- **cycle 1822, wave 73: a stale citation killed a cycle whose code was correct** ([incident](../../incidents/2026-10-07-cycle-1822-explanation-refresh-abort.md)).
+  - Changed Areas cited `go/internal/fleet/quota_test.go`, which a later tdd round dropped from the diff.
+  - `applyPostReviewGuards` aborted raw instead of routing to Build, leaving the claim stranded in `processing/cycle-1822/`.
+  - Content failures now re-enter Build for free when every successor reaches Build, and spent budgets end only the cycle.
+- Cycle 1708 (2026-09-26) hit exit 85 across CLI families on correction re-dispatches and ran retro into the same wall. Cycle 1709 hit the same wall on first dispatch and deferred; one seam now handles all four paths.
+
+- **cycles 1787, 1791, 1792, 1798: a green package killed by the floor's deadline.**
+  - `./cmd/evolve` takes 105–127 s, so the 120 s untagged self-check killed correct builds repeatedly.
+  - One shared budget (`addedtests.PackageTimeout`) now replaces the scattered 120 s and 300 s literals on the protected surface.
+- **cycles 1763, 1764, 1788: a green probe, a red floor** ([ADR-0117](../adr/0117-pre-handoff-probes-run-the-build-floor.md)). Probes ran subsets of inputs and missed tag-gated tests and explanation checks. Now `WholeBuildHandoffFloor` shares one list and input projection between cycle and probes.
+- **Retro on the retry path** ([ADR-0093](../adr/0093-retry-envelope-and-terminal-retro.md)). Routing audit FAILs through retro cost 20–47 minutes per try and dropped repairs. Decisions moved to the audit chokepoint (`decisionOnlyEdge` blocks advisor routing).
+- **Source-grep guards pass on dead code.** An earlier guard checked for `consumeAuditRepairGrant(` in each dispatch file and stayed green while the resume copy was dead and `resume.go` had no audit-FAIL branch. Another checked only that the repair seeder was called, and passed while `resume.go` passed the previous phase (`current`) instead of the dispatched one. Guards now drive the path (`TestResumePath_ReachesTheAuditFailDisposition`, `TestOrchestrator_AuditFailRetriesTheDevCycle`) or pin the argument. See [2026-09-03-repair-rounds-blind-and-flat](../../incidents/2026-09-03-repair-rounds-blind-and-flat.md).
+- **cycle-1603** ([incident](../../incidents/2026-09-02-repair-round-stale-acs-verdict.md)). Round 1's `ship_eligible=false` verdict survived into round 2 and forced every repaired PASS back to FAIL. Round-scoped retirement at the pre-dispatch seam fixed it.
+- **cycles 1679 and 1684** ([verification-wave findings](../../research/verification-wave-findings-2026-09-14.md) F16/F19, [incident addendum](../../incidents/2026-09-15-shipped-item-re-pinned-and-sealed-lease-blocks-refresh.md)). A recovery rebuild after a WARN audit, and a retro-routed retry after an out-of-vocabulary class, both rebuilt with none of the audit's findings. Both now carry the standing findings. The declined repair also left no line anywhere, which made the decision a coded signal.
+- **Blocker breaker origins.** The operator directive of 2026-07-22 says a pipeline blocker is fixed directly, never passed to following cycles. Batch 5 burned six cycles on one recurring class with every signal on disk, and the 862–899 storm burned 37 on byte-identical defect strings. Batch 6 had three different failures share one empty fingerprint, which named the `unexplained-failures` rule. Batch 14 had three distinct auditor findings share one boilerplate fingerprint, which led to self-marked `Unexplained` digests ([fingerprint identity](../../chronicle/2026-07-fingerprint-identity.md)). The 2026-08-09 batch ran 10 failed cycles with 0 ships before the identity-keyed rule tripped, which added `consecutive-failures` ([incident](../../incidents/2026-08-09-zero-ship-batch.md)).
+- **cycles 1329, 1332, 1334.** A diagnosed and consumed fingerprint re-tripped Rule B on every relaunch, because the breaker re-scans disk with no memory. That produced the ack ledger (ADR-0072 extension) and then automatic acks on inbox consumption, so an operator no longer retypes the fingerprint by hand.
+- **Gate-forced FAILs had no class** ([incident](../../incidents/2026-10-07-cycle-1828-gate-forced-fail-earned-no-repair-and-halted.md)). Cycle 1828 passed audit but failed skills-drift due to version skew; `auditGateRemedies` now supplies a repair class (`skills-drift-gate-grades-with-worktree-generator`).
+- **Bookkeeping-only FAILs** ([ADR-0086](../adr/0086-bookkeeping-regrade-microcycle.md)). In cycles 1390–1429, six cycles died to continuation re-drives (about 2M tokens each, 0/11 pass rate) only to author one JSON artifact.
+- **cycles 506, 507, 514 (boot recovery).** Cycle 506 built the recovery functions but never wired them (audit F1, critical). Cycle 507 re-established the function contract in `boot_preflight_test.go` and the wiring in `cmd/evolve`. The 508–513 cascade showed that quarantining the rebuilt ship binary reopens the SHA mismatch, which led to the exclusion.
+- **cycle-1008** ([lessons](../../research/lessons-and-resolutions-2026-07.md) F4). The builder recorded `./cmd/evolve` failing in `build-selfcheck.json` and handed off anyway, burning four downstream phases before the ACS toolchain gate refused ship. The advisory selfcheck became a rejecting floor.
+- **Zero-package blind spots.** Cycle-660 was a build whose only claim was a deletion, and cycle-1101 a lane whose only change was a persona doc past its line budget. Both derive zero Go packages, so they hit the engine's early return, and the persona breach reached main's CI twice on 2026-07-23. Both checks now run outside that engine.
+- **The apicover parity class.** Five live instances, including three main reds, a console PR red and cycle-1022's invisible audit override, came from enforced packages with unnamed exports. The naming floor moved to handoff, and cycle-1048 scoped hard failures to the files a change touched.
+- **cycle-1145** gate-block. Enrolling `./acs/cycle<N>` packages in `.apicover-enforce` caused setup failures that broke every later handoff (see `go/.apicover-enforce`).
+- **cycle-1268.** The floor kept the head of a failing package's output: 400 bytes of a repeated `Deps.TokenResolver is nil` WARN and nothing about what failed. Keeping the tail costs the same bytes and carries the verdict lines.
+- **cycle 1679 (added tag-gated package)** ([incident](../../incidents/2026-09-14-ship-gate-found-what-the-audit-could-not.md)). An added `//go:build acs` package was invisible to the default-context run and first ran red at ship, after the builder had handed the tree over.
+- **cycle 1689 (F37)** ([incident](../../incidents/2026-09-26-lane-edited-the-control-plane-through-a-shell-tool.md)). The builder rewrote the protected `core/cyclerun.go` through a shell tool the role guard never sees, and the violation surfaced only at ship, after the audit. The architecture review (M1) added `--no-renames`.
+- **The advisor menu was an inventory** ([runtime-reference.md](../../operations/runtime-reference.md), 2026-08-23). 65 cards competed for 12 enriched slots, 53 rendered degraded, and 47 had never been selected in 120 cycles. The fix hides a phase from the menu, never deletes it. Wiring the change took six layers, and a mutation survived at each layer until a test pinned it.
+- **cycle-1551** ([incident](../../incidents/2026-08-24-personaless-menu-phase-lane-kill.md)). Inserting an optional phase without a persona killed the lane (`rc=4`) and triggered a batch halt. Cycles 1619 and 1620 spent over 300 s each in retro before deterministic skipping removed the agent call.
+- **cycle-660 and cycle-1591 (removal claims).** Prose claims passed review while deleted files stayed on disk or in the git index (`removedPaths` now checks both disk and index).
+- **cycle 1679 (placeholder token)** ([verification-wave findings](../../research/verification-wave-findings-2026-09-14.md) F14). Round 5's build report carried `FULLSUITE_PLACEHOLDER` under a heading promising every number was executed, and the audit spent a round naming it.
+- **Build-leak recovery** ([multicli validation run](../../operations/multicli-validation-run-2026-05-31.md)).
+  - Cycle-160 and cycle-162 leaks created main-tree recovery and tracked relocation while discarding rebuilt `go/evolve` binaries.
+  - Cycle-176 nested `guards.log` files, cycle-262 config edits, and cycle-268 eval leaks shaped `.evolve/` deliverable subpaths.
+- **Cross-lane relocation** ([incident](../../incidents/2026-10-06-cycle-1811-cross-lane-eval-relocation.md)).
+  - Wave 68 lane 1811 relocated a sibling scout's eval into its own worktree, causing out-of-scope audit failures.
+  - Main-tree ownership now keys paths to owners, keeps scout evals in workspaces, and captures phase baselines (`49` of `138` runtime eval slugs differ from pins).
+- **cycle-962 and cycle-968 (carry-forward filter).** Bare 1-arg `git merge-tree` missed real conflicts (`cycle-826`). Cycle-968 wired the 3-way filter into fleet rebase, and cycle-969 added `evolve branches`.
+- **cycles 786–804 (composition carry-forward).** `cmd/evolve` never bound the RUNG 0 closures, so fleet rebases still re-audited until `…Wired` tests pinned the wiring.
+- **Carryover growth and loss** ([03-carryover-lifecycle.md](../decomposition/03-carryover-lifecycle.md)). Unbounded growth, uncapped prompts (`cycle-488`), unread memo todos (`cycle-667`), and unretired shipped todos (`cycle-1440`) led to TTL stamps and retirement.
+- **cycles 1078, 1104, 1146–1148, 1365 (continuation).**
+  - Review rejections now stamp manifests in `abnormalEpilogue`, bind lane scopes (`1104`), surface prior fail reasons (`1146→1148`), advance bases (`1365`), and release declined bindings ([incident](../../incidents/2026-08-10-continuation-absorbing-fail.md)).
+- **cycle-492** ([ADR-0044](../adr/0044-unified-phase-recovery-protocol.md) C1). A transition-table cycle exhausted the dispatch loop's bound without a recorded terminal outcome and paged the `FAILED_UNEXPLAINED` alarm.
+- **Re-dispatching one CLI after a contract block can demote the gate.** Fallback chains fire only on infra exits, so repeating a failing CLI opens the breaker into advisory mode.
+- **Comparing a contract block's whole rendered reason text is not a safe identity check.** Partial repairs change rendered strings, so violation-code-set intersection is used instead.
+- **A contract-block escalation trigger with no available target still needs a remedy.** Without one, an incapable CLI keeps receiving the same plain directive until the breaker opens purely for lack of anywhere to escalate to.
+- **A CLI family can pass ordinary dispatches yet fail a whole class of contract repairs** (such as creating missing artifacts), so remediation-carrying rejections also escalate.
+- **A remediation-carrying, `Blocks==0` rejection escalates on its second identical occurrence** and keeps the remediation text; remediation-less `Blocks==0` or distinct rejections never escalate (`TestEvalGateEscalation_*`).
+- **A ledger entry recording only Kind/Role with no evidence blinds breaker diagnostics.** A demotion entry's Action field must carry the decision verb and the evidence, not just its category.
+- **D1, cycle-274.** Deleting diff lines instead of blanking them in place broke dead-shell continuation matching (`blanking in place` keeps the anchor).
+- **cycle-802 (retro-bridge-timeout-width10).**
+  - Unconditional `FinalVerdict` writes let post-audit non-floor phase timeouts clobber PASS audits and fail resume batches.
+  - The same incident mislabeled ran phases in `SkippedPhases` instead of `phases_run_verdict_not_adopted`.
+- **cycle-516 (carryover-todo-expiry-never-set).** `recordFailureLearning` omitted `ExpiresAt` on `CarryoverTodo` and `FailedRecord`, making `PruneExpiredCarryoverTodos` a no-op until both stamped TTLs.
+- **The skills-drift storm (cycles 836/838/841/843/849).** Audit gate downgrades (`err == nil` with FAIL) skipped failure learning until `recordFloorVerdictFailure` wired them in.
+- **cycle-1046.** S1 failure digests ran only on `recordFailureLearning` error paths; `ensureFailureDigest` wired verdict-path FAILs too.
+- **cycles 1054/1060 and c1329.** Constant fallback reasons collapsed distinct audit FAILs, and `REPO_CONTRACT_GATE` mapped to `"unknown"` until `verdictFailDistinguisher` added per-failure content.
+- **A hand-rolled sentinel parser once dropped the placeholder-echo guard**, letting `<one line per defect>` mint constant fingerprints; `phasecontract.ReadFailureBlock` fixes it.
+- **cycle-1440 (fingerprint-normalizer-path-variance).** Stripping only two tokens left per-cycle paths, `"cycle N"`, and try denominators splitting one defect across fingerprints.
+- **AD3-1 (cycle-N, ULID suffix, and count folds).** `normalizeReasonForFingerprint` now folds `cycle=N`, `cycleN`, `cycle:N`, `cycle_N`, `cycle-<hex>-N`, `cycle-N-<ulid>`, `<n> finding(s)`, and `<n> file(s)`. Words like `recycle` and the count of deterministic check failures stay identity. Pinned by `TestNormalizeReasonForFingerprint_PinnedPairs`, `TestNormalizeReasonForFingerprint_CycleAndCountShapesFold`, and `TestNormalizeReasonForFingerprint_CountOfFailingChecksStaysIdentity`.
+- **batch-19, cycle-1208.** Constant per-phase epilogue templates collapsed three distinct build aborts as `Unexplained`; `causeHead` now keeps the distinguishing tail.
+- **cycle-7 (worktree teardown).** A wrong prune destroyed the work of a whole PASS cycle. Thus the decision of `teardownCycleWorktree` stays asymmetric. A missed prune costs only disk, so both no-prune conditions (preserve, or the cycle did not complete normally) lean toward keeping the tree.
+- **The resume path used to leak worktrees.** `RunCycleFromPhase` lacked `RunCycle`'s `teardownCycleWorktree` defer until both paths shared the rule.
+- **cycle-1048 (abnormal exit blind spot).** Early abort returns skipped `finalizeCycle` and left stale `phase=retro` states; deferred `abnormalEpilogue` now seals every exit (`TestAbnormalEpilogue_*`).
+- **Verdict-coherence false halts and blind spots.** Clean-exit late-write races, lost landings, and silent no-ship discards led to self-heal verification, lost-landing checks, and silent-no-ship warnings.
+- **Workspace pollution across cycle-number reuse.** Stale reports from killed runs steered downstream phases until `archivePollutedWorkspace` began archiving reused workspaces.
+- **A committing builder's work must become pending again.** Recording creation HEAD lets `normalizeWorktreeToBase` soft-reset committed work back into the pending diff.
+- **`cs.ActiveWorktree` was write-only for a while.** Teardown deleted worktrees while leaving stale paths in `cs.ActiveWorktree`, causing `IsDir` launch failures on resume or retro.
+- **A bare scoped id can resolve to a stale duplicate.** Shared inbox ids resolved to consumed duplicates until `fleet_scope_paths` began passing live paths.
+- **The challenge token was agent-invented before the orchestrator minted one,** producing a token that did not match the one written to `challenge-token.txt`. The orchestrator now mints it once per cycle in the same 8-byte-hex shape the bridge already used, so ledger entries stay indistinguishable across the change.
+- **The correction ladder's salvage rung.** Wrong-path deliverables and blind retries motivated automatic relocation and rung-3 kernel-verified evidence digests.
+- **`evolve campaign run --simulate` left closeout commits on the operator's own branch** ([incident](../../incidents/2026-09-14-simulate-runs-against-the-checkout.md)), because the dossier producer always committed. `cycleDossierParams.FilesOnly` and the `WithDossierCommit` root knob separated "write the record" from "commit it".
+- **A fixed, shared `/tmp` project root is cross-process mutable state.** Concurrent lanes polluted the same path, causing `fatal: not a git repository` noise; `TestCoreTests_NeverPinSharedTmpProjectRoot` scans `go/internal` recursively.
+- **Two rung-2 hunk-intersection implementations compared different coordinate spaces.** Both `RunScopedMergeReview` and its twin now compare pre-image old-side ranges (`TestScopedReviewImplementations_MustAgreeOnOverlap`).
+- **`WithCatalogPublisher` closes a stale-catalog-snapshot class for a mid-cycle mint.**
+  - `registerMintedPhases` publishes the new `Catalog` to the live contract resolver after splicing minted phases.
+  - Rejected mints and unknown agents never publish, and nil publishers stay no-ops (`TestRegisterMintedPhases_*`).
+- **`profileForModelRouting` feeds real per-phase profiles to `router.ClampPlanModelRouting` through `phaseProfile`.**
+  - Declared `model_tier_envelope` ceilings clamp down, envelope-less files clamp up to `universalTierFloor.Min`, and absent profiles pass nil-safe.
+  - Minted `.evolve/profiles/<phase>.json` files resolve through `phaseProfile`, recording fired clamps in `phase-plan.json` (`TestModelTierEnvelope_*`, `TestProfileForModelRouting_AMintedPhaseReadsItsOwnProfile`).
+- **`TestOrchestrator_Enforce_RunsUserPhaseBetweenBuildAndAudit` is the single end-to-end proof that catalog merge, routing-order splicing, signal triggers, and orchestrator dispatch work together as one pipeline for user-defined phases.**
+- **`backfillArtifactPath`'s phase→filename mapping is load-bearing** — a wrong filename means a backfilled artifact lands where the downstream phase never reads it. `retro`→`retrospective-report.md` and `build-planner`→`build-plan.md` are deliberate overrides of the naive default-branch guess. Pinned by `TestBackfillArtifactPath_AllPhases`.
+- **`optionalSkipDetails` splits skip ledger rows into `optional_infra_skip` and `optional_missing_persona_skip`.** Pinned by `TestOptionalSkipDetails_SplitsByErrorClass`.
+- **`HasRunner` lets tests prove routing→dispatch wiring** without triggering the silent missing-runner skip (`TestOrchestrator_HasRunner`).
+- `PlanJudge`/`NewPlanJudge` (`phase_judge.go`) have no production caller yet; the routing-quality judge is wired only in tests, pending a live policy gate.
+- `LedgerEntry.TaskID` routes inbox-lifecycle records through the hash-chained ledger instead of raw `O_APPEND` writes.
+- **`chainReviewer.Review` keeps `Demoted` flags across both exits.** `carryDemotion` preserves demoted status when `contract` short-circuits or runs before `triagecap`.
+- A fresh explanation-document rebase deliberately supersedes the legacy composition rungs. A new base makes the rationale of the Build not valid. Thus the recovery rebuilds and re-audits, even when the patch-id of the lane is stable. Pinned by `TestFreshExplanationRebase_BypassesTheLegacyCompositionRungs`.
+- `MintRunID` implements ULID generation inline (Crockford base32, 48-bit ms timestamp, 80-bit `crypto/rand`) to avoid adding third-party dependencies.
+- **Ship recovery's budget scales with fleet width for contention errors** (`AUDIT_BINDING_*`, `GIT_FLEET_REBASE_NEEDED`). `max(maxRecoveryDepth, fleetWidth+1)` covers sibling landings while keeping constant limits for other errors.
+- `retryOpts` is a single Strategy-value registry of phase-retry recovery hooks. The sequential, resume and evaluate-batch loops all consult it, so a hook cannot silently diverge between them. A nil field means that the path deliberately does not run that hook. `retry_opts_parity_test.go` pins the full field set by reflection. The resume loop uses the reference set minus backfill and ship recovery. A resumed cycle that already shipped therefore degrades a failed best-effort observer and does not abort.
+- **Phases returning `VerdictSKIPPED` produce no deliverable, so the reviewer skips them.** Pinned by `TestOrchestrator_ReviewerSkippedPhasesNotConsulted`.
+- **`safety_invariants_test.go` loads real configs with `kerneltest` and reads roles through structural accessors** (`FirstAnchor`, `ShipTerminal`, `Evaluator`) instead of hardcoded phase names.
+- `decideAfterDebugger` maps the debugger phase's recovery decision (surfaced on `PhaseResponse.Signals`) to the next phase, mirroring `decideAfterRetro`: RESHIP→ship; RERUN_PHASE→the named phase (defaulting to audit); BLOCK/empty/unknown→end. A malformed decision already safe-defaults to BLOCK in the debugger's Classify, so this conservatively ends on anything not explicitly RESHIP/RERUN_PHASE.
+- **`IsShippingVerdict` uses an allowlist so unknown outcomes classify as non-shipping.** `TestIsShippingVerdict_WholeOutcomeVocabulary` checks the full ADR-0079 outcome vocabulary.
+- **Cycles 862–899 forged FAIL verdicts, while 930–932 and 1329 suffered false halts on diagnosed gate downgrades.** `hasSubstantiveFailReasons` with `AuditFailReasons` and `ShipFailReasons` separates gate rejections from forgery.
+- **Worktree provisioning errors now persist to failure-reason and failure-digest surfaces.** Distinct git causes fingerprint separately without masking recurring failures (`TestWorktreeProvisionFailure_*`).
+- **Cycle 1806 lost a fleet lane when `git fetch origin` contended on an unrelated train ref.** Narrow ref-scoped fetches with retries fixed it ([incident](../../incidents/2026-10-06-cycle-1806-fetch-ref-lock.md)).
+- **A width-3 batch emitted 76 uncounted `spine not satisfied` WARNs.** `UnsatisfiedSpineAnchor` and `CycleResult.SpineFailOpens` made missing predecessors countable.
+- **The R8.5 spine-floor flip to `enforce` validated against 536 real `.evolve/runs` directories**, finding zero transitions that the floor blocks after ~cycle-480 (`TestSpineReplay_LocalHistory` under `EVOLVE_SPINE_REPLAY_DIR`).
+
+## Core file group 5 rationale
+
+The reasons that the comments of the phase-I/O, ports, reset, resume, repair, retry and reviewer files carried. The code and the tests state the what.
+
+- **Phase-I/O stays byte-identical below its stage.**
+  - The build-plan envelope is served only at `EVOLVE_PHASE_IO>=advisory`. It also needs the planner enabled and a readable file.
+  - Every other case returns an empty body, and the build phase reads disk as before. A missing file gives an empty body, never an error.
+  - `PhaseInput` is assembled only at `>=enforce`, from one `router.Digest`; below it the zero value keeps dispatch identical to the pre-cutover loop. A digest failure skips the shadow comparison and, at enforce, still assembles the input with an empty upstream view.
+  - `NewPhaseInput` deep-copies the env map so a later loop iteration cannot mutate a sealed input. `PhaseInput` is excluded from JSON because its channels are unexported; the subprocess path keeps using `Context`.
+  - The shadow comparator re-derives expected values from the signal directly, not through `HandoffsFromSignals`, so a projection bug surfaces as a mismatch. It compares against the keys the phases really read (`challengeToken` camelCase, `carryover_summary`), so key drift surfaces. The shadow ledger append is best-effort and must never affect the cycle.
+- **Judge parsing.** `parseJudgeVerdict` takes the LAST balanced JSON object.
+  - A brace inside the rationale must not be miscounted.
+  - The echoed example in the prompt must not be taken as the answer.
+  - A judge error fails open to score -1.
+  - Phases are ordered deterministically, so the prompt prefix stays cache-friendly.
+- **Phase request fields.**
+  - `ProjectRoot` is the runtime-data root and `Worktree` the shipped-tree root; collapsing them lets a predicate run against the wrong tree. An empty `Worktree` is the degraded provisioning-failure mode.
+  - `WorktreeBaseSHA` is the host-owned cycle base. Integrity checks diff against it, never against a mutable manifest field.
+  - `Fence` comes from the orchestrator's write-permission rule, and the runner enforces it. A phase never sets it. `WorktreeVerified` never crosses the subprocess envelope.
+  - `Assignment` is the CLI-neutral `TaskAssignment` (I-17, X19a). It holds the tier and the effort, and it names no CLI. In `auto` mode the clamped tier of the advisor plan goes into `Assignment.Tier` as a soft overlay. `BudgetScale` of 0 or 1 is unscaled; below 1 never shrinks.
+  - `Driver` is an opaque `llmroute.Binding` with no JSON key. Only the contract escalation sets it, from the routing walk. Core passes it to the runner and never compares it.
+  - `Driver` does not cross the `phaseproto` wire. Thus a phase that runs through `SubprocessRunner` gets no escalated driver. No production path builds that runner today.
+  - `TestReviewWithCorrections_TheEscalatedDriverEndsWithTheLadder` proves that the escalated driver ends with the correction ladder.
+  - `PersonaProber`: only a KNOWN persona absence (an error wrapping `ErrAgentDocMissing`) is deterministic enough to exclude a phase from the menu.
+- **Ports.**
+  - `LedgerEntry.cycle` accepts an int or a legacy string. On-disk bytes are never rewritten, because that can cascade hash-chain breaks through every later entry.
+  - Ledger `Source` on `phase_skipped` entries is `router`, `psmas` or `content`. `Action` carries the self-heal verb (`extend`, `pause`) or the inbox verb (`claim`, `promote`). `WorktreeTreeSHA` binds ship's tree-drift check to the audited changes, not the auditor's unchanged base.
+  - `GuardDecision.Alarm` marks an integrity violation (an agent touching the control plane that grades it) and additionally emits a CRITICAL record to `.evolve/integrity-alarm.jsonl`.
+  - `PhaseRequest.Assignment.Effort` and `BridgeRequest.Effort` carry the ladder effort of a retry (ADR-0142 L3). Empty means the tier default. No core path sets it until L5.
+  - `BridgeRequest.ProjectRoot` zero disables sandbox confinement for the call; `RequireSandbox` fails the launch closed. `ChainAttempt` makes a chain-walking handle pass the request through instead of walking again. `SessionName` pins a tmux session, which the caller then owns for teardown. `SecondaryArtifacts` are existence-only waits; the artifact-timeout final poll completes without them and the phase gate reports the absence.
+  - One function derives the bridge PID file name from the stdout-log path. The bridge writer and the observer reader share it, so a rename moves both.
+- **Post-build repin.** It is never operator-authorized and fails open (a refusal warns and returns a zero result); the ship gate stays the backstop. An empty build commit is unverifiable, so a stripped binary cannot self-authorize a repin. The provenance function is a package seam so the decision stays git-free under test.
+- **Orphan pruning.**
+  - A superseded branch is kept before any PR check when a worktree has it checked out or a continuation binding names it.
+  - A delete runs only when `hasOpenPR` reports false.
+  - A refused delete is recorded and the walk continues.
+  - An error from listing, the registry, git or `hasOpenPR` aborts before a further delete.
+- **All-families quota exhaustion.**
+  - It is terminal only for two or more tries that all exited 85. The bridge alternates families, so an all-85 sequence means every family at every allowed tier is drained. A single try proves nothing.
+  - `cyclehealth.ClassifyOutcome` matches the abort-reason prefix to classify DEFERRED. The loop then stops resumable and does not burn the next cycle.
+- **Repair rounds.**
+  - The audit-repair and decline reason prefixes are single constants shared by the emitter and the consumer. A drifted literal silently disables the bound.
+  - The context keys are exported and single-sourced because the setter lives in core and the readers in `internal/phases/*`.
+  - Repair context derives only from persisted cycle state, so the live loop and crash-resume cannot diverge. `withContext` copies on write so the dispatch snapshot never inherits a round's brief. Audit and retro are not repair-seeded: audit re-reads its own artifacts, retro holds the dossier.
+  - Findings drop LOW (advisory at the ship gate) and rank through reportdoc, so the dashboard and the brief sort alike.
+  - A prompt archive never overwrites an existing one, because a counter rollback can erase the first attempt's evidence. A rename failure is reported, never fatal.
+- **Cycle reset (`SealCycle`).**
+  - The workspace is archived, never deleted, to a sibling `.reset-<UTCnano>` directory.
+  - The snapshot, manifest and deterministic retrospective are written INTO the workspace before the rename. The archive is then complete when it appears.
+  - The retrospective write hard-fails before the destructive rename, so the workspace stays intact for a clean retry. The lesson points at the archive, the durable location.
+  - A path escaping the evolve and project roots is refused before the rename.
+  - One timestamp covers the archive suffix, manifest, ledger entry and state.
+  - The liveness fence uses `runlease.OwnerLive` (fresh heartbeat AND live pid) when `PidAlive` is wired; a stale heartbeat is never live (pid reuse). Dry-run never blocks. `Force` over a live owner is recorded.
+  - An automated seal carries `autosealRole`, never `operator`, so it cannot move the ledger-verify epoch anchor.
+  - State changes run under the `<state.json>.lock` sidecar on the RESOLVED path, because a worktree's state.json links to canonical.
+  - ORDERING IS LOAD-BEARING: `failurelog.Record` runs BEFORE the seal's own read-change-write. The seal then stays final authority on `lastCycleNumber`, `currentBatch` and `lastUpdated`.
+  - The unlocked read and write primitives are used because the lock is already held. A second lock deadlocks.
+  - A missing state.json is soft-skipped. Removing cycle-state.json is the abandon commit point.
+- **Resume.**
+  - One timing owner spans abnormal and normal exits. Recreating `cycleRun` at either boundary appends the resumed segment twice.
+  - The owner context is reassigned to the live one, so the failure-learning dispatch sees real cancellation.
+  - The survey emission is unconditional (a resumed cycle dispatching nothing still has pre-crash outputs); the timings write keeps its emptiness guard.
+  - `checkpoint.gitHead == "unknown"` and an empty worktree path skip their validations. `git rev-parse HEAD` is read through `Capture` because callers depend on the raw, untrimmed output.
+  - Resume successor: a spine-valid phase uses the static kernel (byte-identical); an inserted phase uses `routing-plan.json`, else an archetype degrade that never skips the audit gate.
+  - The final verdict is recovered from host disposition, never agent prose; a checkpoint without the last floor's evidence stays WARN.
+  - A goal is never retargeted by a new caller goal; legacy fleet checkpoints use their lane pin.
+- **Retry.**
+  - Disposition actions are consts: a drifted literal is how the retro gate once looked for `failure-lesson*.yaml` while the persona wrote `inst-L*.yaml`.
+  - The envelope takes the policy as a parameter so the rule cannot read a different policy than the caller enforced. A deterministic floor candidate halts before any policy lookup. Absent or unrecognised evidence yields decline-only, which never grants a retry and never halts the batch. `Reason` is always populated.
+  - The adjudicator proposes; `clampAdjudication` binds it so it can only pick a more conservative legal action. A nil, unjustified or out-of-vocabulary proposal yields the default. A deep-tier dispatch is paid only when more than one action is legal.
+  - `retryOpts` is pinned by reflection (`retry_opts_parity_test.go`). The evaluate-batch set deliberately omits backfill (workspace writes under concurrency), ship recovery (it rewrites sequential cursor state) and quota exhaustion (no resumable partial-batch checkpoint). `retryPhaseRunner` reads only immutable handles and is safe to call concurrently. Hook order: backfill, then optional off-floor skip, then post-ship observer skip. A worktree is preserved from exit cleanup while a ship failure is unresolved.
+  - The build tier raise only raises, clamped by the real profile envelope.
+  - The inbox batch reader skips a malformed claim. `inboxmover` cannot replace it, because of an import cycle through the ledger adapter.
+- **Reviewers.**
+  - A `ContractVerifier` must never touch the global contract-gate breaker. A multi-rung repair then counts several blocks for one flaky deliverable and demotes the gate batch-wide. Only the ladder's final outcome goes through `Review`.
+  - `Reason` must be non-empty on a reject.
+  - `ChainReviewers` short-circuits on the first rejection and carries earlier demotion evidence.
+  - The wired-probe interfaces exist because core cannot import `internal/deliverable`.
+- **Tests that swap package hooks are serial.** In `quota_defer_retro_skip_test.go` and `quota_exhaustion_test.go`, the tests that assign `QuotaBoundaryCheckpointer` (or the sibling checkpoint hook) do not call `t.Parallel()`. The other tests in these files are parallel.
+
+## The bookkeeping batch
+
+- **Status: the mechanism exists. No production code uses it.** `evolve cycle` does not call `WithBookkeeping`.
+- **I11 owns the wiring.** I11 owns the feeds and the `BookkeepingFlusher` wiring. It must add a `WithBookkeeping` call at the composition root, a durable sink, and a test on the composed path. I9 must not set the stage to enforce before this. At each stage, including enforce, the dossier closeout commits to `main` as before. Nothing is live.
+- **What the mechanism does.** `WithBookkeeping(stage, sink)` sets the stage and the sink. At enforce with a sink, a non-fleet closeout uses `DossierBatched`: it writes the two files and adds one `BookkeepingEntry`. It makes no commit. At shadow, or with no sink, the closeout commits. A batched closeout with no sink fails with an error.
+- **A fleet lane is not batched.** A lane always uses `DossierPending`. `dossier.PublishPending` then commits the pair to the plane's `main`, and it does not read the stage. The F2.7 race stays for each lane. The owner is I5, at the flush of a code batch, together with I11.
+- **The sink must be durable before it is wired.** `BookkeepingBatch` is in memory. A one-shot process loses its entries when it exits. I5 supplies a sink that survives a process, and the flusher. Wire the sink only then.
+- **The inbox stamps are not batched.** `evolve sync-main` still calls `CommitKept` and `CommitReplay`. The owner is I11. `inboxstamps.Plan.HoldKept` and `HoldReplay` take a `BookkeepingSink` and add one `BookkeepingInboxStamp` entry. A list with no path adds nothing. `inboxmover` has no holder, because `BookkeepingSink` is the one port.
+- **`BookkeepingFlusher` is a declared port.** `integration.SkipsL2` and `integration.FlushDue` hold the pure policy for I5.
+- **A failed write adds no entry.** `writeCycleDossier` writes the two files first and then adds the entry. An entry never names a file that was not written. A test pins this order.
+- **One home for the pair.** `dossier.CorpusPair` gives the paths and the commit message. The committed write and the batch entry both use it.
+
+## Test seams and the coverage floor
+
+The package is held at 100.0% statement coverage with `-tags integration`. The line `./internal/core 100` in `go/.cover-strict` enforces this floor. Cycles 1946 and 1950 built this work. Both cycles ended in FAIL, and the console landed it afterward.
+
+Two unexported package variables in `json_seam.go` let a test reach a failure that no real input can cause:
+
+| Seam | Default | Failure that it exposes |
+|---|---|---|
+| `marshalIndentJSON` | `json.MarshalIndent` | The encode-error branch of a writer. The encoder cannot fail on the plain structs that core writes. |
+| `randRead` | `rand.Read` | The entropy error in `MintRunID`. The guard zeroes the entropy and the run ID stays valid. |
+
+Rules for these seams:
+
+- Every `json.MarshalIndent` call in core that has an error branch goes through `marshalIndentJSON`. A new writer follows this rule, so its error branch stays testable.
+- A guard is covered through a seam. Do not delete a guard to reach 100.0%. Go 1.23 `rand.Read` can return an error, so the `MintRunID` guard stays.
+- A test that swaps a seam does not call `t.Parallel()`. Register the test in `serialRequiredTests` in `parallel_default_test.go`.
+- A test reaches each error branch through the real entry point, for example `writeBuildSelfCheckArtifact`, and not through the seam alone.
+- A test that proves concurrent dispatch uses a barrier, not a sleep. In `TestDispatchEvaluateBatch_Concurrent`, each runner waits at a `rendezvous` until all batch members arrive. A serial dispatch fails because a runner stops its wait and records a miss. A sleep with a peak counter failed on a slow CI runner when the second runner started late.
+
+For the related rule on test isolation, see [driver tests must be environment-hermetic](../../conventions/hermetic-driver-tests.md). `TestMain` calls `gittest.IsolateHostCredentials` before any test runs and calls `restore` after `m.Run`.
+
+## The cover run of a tiered package
+
+The cover run (`go/internal/core/cover_changed_floor.go`) keeps an env-exclusive package such as `internal/bridge`. The unit lane, the added-tagged lane and the plumbing fallback keep the drop. Their NOTE says that the cover run measures the package. The NOTE of the cover run names the exclusion tag.
+
+- **One tag set for each package.**
+  - `packageCoverTags` is `covchanged.DefaultTags` plus the exclusion tag that `ciparity.EnvExclusiveTagOf` declares for the package.
+  - Between `coversplit.Plan` and the first pass, `tierRuns` moves each tiered package into its own `coversplit.Run` with its tags. Only that call runs under `notmux`.
+  - Every other package keeps `DefaultTags` and its shared tmux server. This includes `cmd/evolve`.
+  - The profiles merge as before, and the retake reuses the runs.
+  - `scopedCoverProfile` is the one entry point. It applies `tierRuns` in every call, and the unit lane has no tiered package, so there it changes nothing. It returns the tag set of the failed run beside the status. The rerun of the red lines and the headline read that set.
+  - The judge step groups the changed packages by their tag set (`coverTagGroups`). It calls `Workspace.Check` once for each group. `coverChangedPackages` and `buildsUnderCoverTags` use the same `packageCoverTags`. The headline of the changed-function check names the union of the groups.
+  - `DefaultTags` does not change. The target `test-notmux` of the Makefile and one step of the ubuntu CI job run the `notmux` build.
+  - A package whose files all carry `notmux` builds no file under its own set, so the cover run does not list it.
+- **A function below 100% is refused** at the stage `enforce`, also in a tiered package. The cause is a hermetic test that is missing, as [hermetic-driver-tests.md](../conventions/hermetic-driver-tests.md) asks.
+- **One exception: not measured at the floor.** A function of a tiered package is not refused when two things hold. It is profiled with no covered statement, and its name is declared in the same file at the floor base. Its earlier coverage came from the tier, so the floor prints a WARN line with the tag and records a residual (`noteNotMeasured`). A function that is new, moved to another file or renamed is refused. The builder adds a hermetic test.
+- **The function with zero statements** in this rule means a function with statements and no covered statement. A function with no statement at all is profiled as full, as before.
+- **Risk.** If the tests without tmux time out under a live wave, the cover run drops the package again. It then lists each changed function as not measured.
+
+## Base-red attribution in the build floor
+
+The repo-contract, unit-test and cover-changed checks judge a red test against the lane base before they reject the lane.
+`ReviewInput.laneReds` calls `baseattr.Attributor`. It reruns only the red test keys in a detached checkout of the base.
+A red that the base shows too does not reject the lane. The floor writes a NOTE and emits `BUILD_BASE_RED_ATTRIBUTED`.
+
+A lane-only red still rejects. The rejection lists the base-red keys as information.
+
+An attribution that cannot run blames the lane as before. The floor writes a WARN and emits `BUILD_BASE_RED_UNJUDGED`.
+
+`FailOpen` wraps a `FloorJudge` and keeps the WARN for a judge error.
+
+`DefaultBuildFloorChecks` computes the changed paths once and passes them to the unit-test and cover-changed check functions.
+`UnitTestFloorJudge` and `CoverChangedFloorJudge` read the paths themselves through `floorPaths`, then call the same check functions.
+
+`floorPaths` reads the paths with `worktreePathsSince`. A failed `git diff` or `git ls-files` is an error, so a failed read never looks like an empty change.
+`changedWorktreePathsSince` keeps its old result: it drops the error and returns the paths that git gave.
+
+`FloorEntryRun` makes a registry run function from a `FloorJudge`. It sets `Worktree` and `ProjectRoot` to `Root`, and `WorktreeBaseSHA` to `Base`.
+Each line of the judge is one red. A judge error, or an unreadable root, is an error and never a red or a pass.
+
+When the base and `main` are both red, the build floor opens the main-red stop. The file is `main_red_stop_open.go`.
+
+- `OpenMainRedStop` is the one opener. `core` owns it, because `core` imports `mainstop` and `inboxfile` directly.
+- `mainRedSink` gives the injected field `ReviewInput.MainRedStop`, or `OpenMainRedStop` when the field is nil. Only tests set the field.
+- The opener starts or refreshes the stop through one `mainstop.Update`. It returns `opened` as true only when no stop held before the call.
+- A stop that was released does not hold, so the next red `main` opens a stop again.
+- The opener then files the fix item through `inboxfile.Mint` on each call. An item that is pending is not filed again, and a lost item is filed again.
+- A stop that cannot be written is the error `main-red stop: write the stop`, and `opened` is false.
+- A mint error is the error `main-red stop: file the fix item <id>`. The stop stays written, and `opened` keeps its value.
+- The fix item has the id of the stop, weight 1.0, priority `critical`, class `correctness` and source `main-red-stop`.
+- Its kind is `fix`, as the base-red item of `ciwatch` has. A kind with the prefix `pipeline-` goes to the console list, and then no lane can build the fix.
+- Its `files` field holds the import path of each key package, one time each. Its acceptance names each key and a regression test.
+- `stopOpening.through` calls the sink and emits `GATE_REPO_MAIN_RED_STOP_OPENED` when `opened` is true. The signal gives the keys, the `main` commit and the fix item.
+- The signal is a warning when the fix item is in the inbox. It is an incident with the field `fix_item_error` when the stop opened and the item was not filed.
+- A verdict with no `MainRed` key calls no sink and emits nothing. A stop that held before the call emits nothing.
+- `OpenMainCIRedStop` (file `main_ci_red.go`) opens the same stop from a red CI of `origin/main` with no lane verdict. It makes one key of the package `CIPackage` for each failed job, and files the fix item with a CI cause. A verdict with no failed job opens nothing. `StopCIKeys`, `StopLaneKeys` and `StopCIOnly` split a stop, and `CIKeysStayRed` wraps a key runner so that a CI key is never run and never green. Ship and the integration train use the wrapper. `MainCIRed.Incident` builds the `GATE_REPO_MAIN_CI_RED` incident, which the loop poll of `cmd/evolve` emits when the stop opened.
+- A sink error on the build floor is one WARN line. The floor result does not change, because the ship check owns the stop.
+- The signal of the build floor has the run, the cycle and the phase `build`.
+- Tests of the opener: the five `TestOpenMainRedStop_*` tests that call it, and the three `TestStopOpening_*` tests.
+- `TestOpenMainRedStop_TheBuildFloorSignalsTheOpeningWithItsRunAndTheBuildPhase` and `TestMainRedSink_TheInputHookWinsAndTheRealOpenerIsTheDefault` pin the build floor.
+
+`BaseRedAttributor` builds the `Attributor` through `baseattr.New`. The main ref and the scratch path have one home there.
+It reads the rerun budget `gates.base_red_rerun_seconds` from the policy of its root.
+It returns an attributor with no serialize hook, and it writes a policy warning to the writer of the caller.
+`ReviewInput.attributor` sets the tier lock as the serialize hook of the returned value.
+The audit tier sets no hook, because the tier holds that lock already (see [internal-phases-audit-ciparitygate.md](internal-phases-audit-ciparitygate.md)).
+
+`TestBaseRedAttributor_ACallerWithNoSerializeHookGetsThePolicyLimitAndItsOwnRunner` pins the second caller.
+`TestBaseRedAttributor_AMalformedPolicyWarnsOnTheWriterOfTheCaller` pins the writer.
+
+`covchanged.TagFlags` gives the `-tags` flag list. `coverTestArgs`, the cover-changed floor and the ship stop check use it.
+
+`main_red_park.go` registers only the two codes that `core` emits: `GATE_REPO_MAIN_RED_PARKED` and `GATE_REPO_MAIN_RED_STOP_OPENED`.
+The package `selfheal` builds each event of `GATE_REPO_MAIN_RED_STOP_WOULD_REFUSE`, `GATE_REPO_MAIN_RED_STOP_RELEASED` and `GATE_REPO_MAIN_RED_STOP_ESCALATED`, so it registers the three codes (see [internal-selfheal.md](internal-selfheal.md)).
+`mainstop.ProofReds` gives the `-tags` list of each proof run of a stop (see [internal-mainstop.md](internal-mainstop.md)).
+`MainRedSink` takes the project root and the verdict. It has no cycle parameter, because no opener reads one.
+Design: [gate-contract.md](../gate-contract.md), section 7, and the G4 page that it links.
+
+## The park of a lane on a red main
+
+The file is `main_red_park.go`. The design is in [gate-contract-g4-base-red-attribution.md](../gate-contract-g4-base-red-attribution.md), section 7.4.
+
+- Ship returns the code `MAIN_RED_PARK` when the red tests of the lane are red on its base and on `main`. `recoverShipErrorRoute` sends that error to `parkOnMainRed` before the budget check, so a park occurs at each recovery depth.
+- `parkOnMainRed` does three steps. It writes a checkpoint with the reason `MainRedReason` through `MainRedBoundaryCheckpointer`. It opens or refreshes the stop in `main-red-stop.json` and adds the parked cycle. It emits `GATE_REPO_MAIN_RED_PARKED`.
+- The signal is a warning when the two writes pass. It is an incident when one write fails, because the cycle cannot resume from such a park. The signal gives the cause, the evidence and the next step.
+- `baseattr.VerdictOfDebug` reads the verdict from the debug values of the ship error. The stop gets only the `MainRed` keys, so a key that is green on `main` never enters the stop.
+- When ship did not judge `main`, the verdict has no `MainRed` key. The park then opens no stop. It adds the parked row and keeps the checkpoint, and the signal says that ship did not judge `main`.
+- The cycle then ends with the ship error, and `errors.Is` finds `ErrMainRedParked` in it. `isParked` is true for that error and for `ErrAllFamiliesExhausted`.
+- A parked cycle gets no failure lesson, no failure digest and no abnormal epilogue. The interrupt checkpoint does not replace its checkpoint. Thus the lane is not blamed, and its phase stays resumable.
+- `failureLearningGate` gives `gateParkDeferred` for each parked error.
+- `laneParked` accepts the reasons `quota-likely` and `main-red`. `PausedScope.Reason` gives the reason to the caller, and `resumableReasons` holds `main-red`.
+- The signal code has the prefix `GATE_REPO_`, because the registry refuses a code without the prefix of its module.
+- Pinned by `TestRecoverShipError_MainRedParkWritesAMainRedCheckpointAndAStopRow`, `TestRecoverShipError_ASecondParkRefreshesTheStopAndKeepsItsOpenTime`, `TestRecoverShipError_AParkOnAnUnjudgedMainOpensNoStopAndStaysResumable` and the `TestParkOnMainRed_*` tests.
+- `parkOnMainRed` takes the cycle from the cycle state, so the stop row and the checkpoint name one cycle. The caller reads the verdict from the ship error.
+- `TestRunCycle_AFirstShipThatParksOnARedMainIsNotAFailedCycle` pins the park of the first ship of a cycle. `TestParkOnMainRed_TwoFailedWritesGiveAOneLineIncident` pins the one-line cause of two failed writes.
+- `TestResumeExecution_AShipThatParksOnARedMainIsNotAFailedCycle` pins the park of a resumed ship. `TestIsResumableReason_AMainRedParkIsResumable` pins the reason.
+- The park opens the stop through the opener of `main_red_stop_open.go` before it adds the parked row. Thus the first park files the fix item and emits the opened signal with the phase `ship`.
+- `parkInStop` only adds the parked row. The opener is the one home of the write that starts or refreshes a stop.
+- An error of the opener joins the error of the row write, so a park with no fix item is an incident.
+- `TestParkOnMainRed_OpensTheStopAndFilesTheFixItemBeforeItAddsTheParkedRow` and `TestParkOnMainRed_AFixItemThatCannotBeFiledMakesTheParkAnIncident` pin the two rules.
+- Limits: the exit code of a parked cycle and the release of its claims are the work of `cmd/evolve`. The pool reads the stop before it resumes a parked lane. `parkedLanes.resume` in `cmd/evolve` resumes the lanes only when `mainstop.Stop.Resumes` holds for the tip of `main`.
+- `parallel_evaluate` at `shadow` is no longer the same as `off` (2026-11-15). `parallelEvaluateBatch` computes the evaluate batch with the existing batch code at `shadow` and at `enforce`. At `shadow` it emits `PARALLEL_EVALUATE_SHADOW` with `fields.batch`, then returns no batch, so each member still runs serially. At `enforce` it returns the batch for `dispatchEvaluateBatch`. Pinned by `TestOrchestrator_ParallelEvaluateShadowRecordsBatch` and `TestShadowIsNotOff`.
+- **Core test git-start guard.** `TestCoreTestGitStartsStayInsideTheRecordedCount` (`git_starts_ceiling_test.go`) calls `gitstarts.Verify(".", "testdata/gitstarts.json")` so core test git starts never rise above the recorded baseline ([internal-gitstarts.md](internal-gitstarts.md)).
+
+## The audit round scope (ADR-0168)
+
+- **Scope.** `computeAuditScope` builds the scope of audit round *r* from two tree SHAs. The tree of round 1 comes from the auditor binding in the ledger. The tree of round *r* comes from `worktreeContentSHA`. The binding uses the same function, but it does not exist before the audit.
+  - The hunks are the post-image lines of `git diff-tree -U0`.
+  - A pure deletion becomes one line, so it fails closed.
+- **No scope is round 1.** A missing binding, an empty tree SHA, a lost archive, a git error and an in-place worktree each give no scope. The round then runs as a full audit and `AUDIT_REREVIEW_NO_SCOPE` names the reason. `ReauditCycle` has no `AuditRound`, so a re-audit stays a full audit.
+- **Both entry points.** The dispatch path and the resume path set `PhaseRequest.AuditScope`. The scope is written to `audit-scope.round<n>.json`, so the decision after the audit reads the same scope: `TestScopeReachesAuditOnDispatchAndResume`.
+- **Identity.** At `enforce` with a scope, a previous finding is fixed only when `audit-round-dispositions.json` holds a FIXED entry with evidence that resolves. A missing or DEFERRED entry leaves it open. The file is archived each round and never shares a file with the continuation ledger: `TestMissingDispositionIsOpen`.
+- **Late.** A finding is late when its host id is new and its location is outside the cumulative hunks. No open previous finding may sit there. Lateness is sticky. A filed finding stays filed when the next round repeats it: `TestRewordedOldFindingStaysOpen` and `TestReplayCycle2035Shape`.
+- **Shadow.** At `shadow` the judgments equal the unscoped judgments: `TestShadowAndMissingScopeLeaveTheJudgmentsUnchanged`. The host only emits `AUDIT_REREVIEW_SHADOW` with the late counts.
+- **Filing.** At `enforce` a valid `## Filed (late)` entry becomes one inbox item through `inboxfile.Mint`, which skips a repeat. A filing failure keeps the finding in `audit-late-findings.json` and emits a signal: `TestStageActorAtEnforce` and `TestEnforceFilingFailureKeepsTheFindingInTheNoteAndSignals`. The core `StageActor` port of ADR-0167 does not exist yet, so the test drives the production entry `emitPhaseBindings`.
+
+- **Seal after a panic (K4).** `releaseRun` seals the stage evidence in its own `defer`, so a panic in the cleanup cannot skip the seal. `TestReleaseRunSealsEvenWhenTheCleanupPanics` pins it. The resume path has the ship-window release and the seal in two `defer` calls. No test can make `shipwindow.Lease.Release` panic from this package, so existing resume cases only pin the order.
+## Resume identity (W2.2)
+
+- **The record.** A fresh cycle writes one `cycle_identity` ledger record, in `sealResumeBinding`, next to the resume witness and before any phase record. The message of the record is the `graph_hash`, the `contract_hash` and the `policy_hash` ([internal-cycleidentity](internal-cycleidentity.md)). The ledger writer is the only writer. At stage `off`, or when no `ResumeIdentityConfig` is wired, the cycle writes no record.
+- **The check.** `verifyResume` runs the carrier heal first. Then `verifyResumeIdentity` finds the `cycle_identity` record of the cycle in the ledger and compares it with the identity now. The cycle number is the cycle of the cycle state, or the cycle of the checkpoint when the state has none.
+- **A cycle with no record.** A cycle that started before W2.2 has no record. It resumes as before, with one WARN line, at each stage.
+- **A mismatch at `shadow`.** The resume goes on. The orchestrator emits `CYCLE_RESUME_IDENTITY_SHADOW` (module `cycle`). Its fields are `stage`, `parts`, `recorded` and `current`.
+- **A mismatch at `enforce`.** The resume refuses with a `*cycleidentity.MismatchError`. The error names the changed parts and wraps `cycleidentity.ErrMismatch`.
+- **The migration parameter.** `CycleRequest.AcceptIdentityChange` lets a mismatched resume go on at `shadow` and at `enforce`. The orchestrator then writes one `cycle_identity_override` ledger record. It names the changed parts and holds the recorded and the current identity.
+- **The set of the parameter.** When that record cannot be written, the resume refuses. The operator sets the parameter with `evolve cycle resume --accept-identity-change` or `evolve loop --resume --accept-identity-change`. No environment value sets it.
+- **An identity that cannot be checked.** When the ledger cannot be read, the record cannot be decoded or the identity now cannot be computed, `shadow` prints a WARN and goes on. `enforce` refuses.
+- **The stage key.** `resume.identity.stage` is a typed stage key with the default `shadow` ([internal-policy](internal-policy.md)). The flip to `enforce` is an operator step.
+
+## The hop rule of the audited-change carry (ADR-0172)
+
+- **Hop.** One hop is one moved main that the lane carries. `recordCarryHop` counts it in `CycleState.Carry`, which keeps the hops, the audited base and the tree of the lane. `identityCarryForward` writes the tree through the shared `Carry` pointer.
+- **Limit.** `maxCarryHops` is 3. At the fourth moved main, `carriedPendingChange` declines and the cycle audits again, with the reason in the `reaudit` signal.
+- **Proof.** `carriedPendingChange` proves that the pended change is byte for byte the audited change. `carriedFromBase` makes `identityCarryForward` prove it again from the audited base at each hop. `heldAuditedTree` gives the ship unwind the tree of the chain.
+- **Reset.** `supersedePreviousAuditRound` clears `Carry`, so a new audit starts a new chain.
+- **Report.** `RecoveryPathRebind` and `RecoveryPathReaudit` are the two paths that the wave report counts.
